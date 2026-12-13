@@ -7,7 +7,7 @@
 - **可逆**：原文由 Bun 钩子按内容哈希落盘归档，桩里写着路径，模型用自带的读文件工具就能取回。
 - **缓存友好**：桩是确定性的，客户端每轮重发历史时同一单元得到逐字节相同的桩；没有东西可折的请求原字节放行。
 - **不出错时零影响**：任何异常、超时都原样放行；改写途中出错会整体撤销。
-- **模型自己写摘要**：客户端装了注册压缩工具的插件（如 [magpie-switchman-zcode-plugin](../magpie-switchman-zcode-plugin)）时，旧对话由模型按 bili 的分层规则压成摘要块——增长 22,500 token 且可压缩量 50,000 token 触发，T1 → T2 → T3。
+- **模型自己写摘要**：客户端装了注册压缩工具的插件（如 [magpie-switchman-zcode-plugin](https://github.com/mrzturn/magpie-switchman-zcode-plugin)）时，旧对话由模型按 bili 的分层规则压成摘要块——增长 22,500 token 且可压缩量 50,000 token 触发，T1 → T2 → T3。
 - **零依赖**：纯 JS，中间件部分跑在 magpie 网关进程内的 moejs 里，钩子部分跑在 Bun 宿主里。
 
 ## 它解决什么
@@ -113,7 +113,7 @@ magpie 先跑 Bun 钩子、再跑同步中间件。两边调用**同一个纯函
                               按会话 id 找到同一份状态 → 加载这里发布的同一份内核 → 执行 → 写回
 ```
 
-摘要要模型来写，所以这件事必须由两个项目配合：网关这边拥有状态、改写每个请求；客户端插件负责注册与执行工具。两边靠会话 id（网关的 `ctx.session` = 插件拿到的 `_meta.session_id` 去掉 `sess_` 前缀）和共享目录对上。
+摘要要模型来写，所以这件事必须由两个项目配合：网关这边拥有状态、改写每个请求；客户端插件（ZCode 配套插件见 [magpie-switchman-zcode-plugin](https://github.com/mrzturn/magpie-switchman-zcode-plugin)）负责注册与执行工具。两边靠会话 id（网关的 `ctx.session` = 插件拿到的 `_meta.session_id` 去掉 `sess_` 前缀）和共享目录对上。
 
 **启用条件**：请求里声明了 `compress` 工具，且至少有一个同前缀的同伴（`decompress` / `search_context` / `acp_status`）——只认一个叫 `compress` 的工具不够，别的插件完全可能有个压缩文件用的 `compress`。没装客户端插件的 Agent 一切照旧。
 
@@ -235,7 +235,7 @@ Switchman 的折叠策略直接取自 bili 的 acp-kernel（`kernel/src`）：
 
 位置带来的不同：bili 跑在客户端侧，有跨请求的状态、能调模型、能注册工具；Switchman 跑在网关里。网关自己不执行工具，所以——
 
-- **摘要由谁来执行**：网关负责"何时提醒、折哪段、状态跟踪、重建视图"，摘要文本由模型写、由客户端插件执行（[magpie-switchman-zcode-plugin](../magpie-switchman-zcode-plugin)）。没装插件的 Agent 只有确定性占位符这一层：信息不丢，只是挪到了磁盘上。
+- **摘要由谁来执行**：网关负责"何时提醒、折哪段、状态跟踪、重建视图"，摘要文本由模型写、由客户端插件执行（[magpie-switchman-zcode-plugin](https://github.com/mrzturn/magpie-switchman-zcode-plugin)）。没装插件的 Agent 只有确定性占位符这一层：信息不丢，只是挪到了磁盘上。
 - **取回走文件**。bili 注册了取回工具 `acp_retrieve`，把原文作为工具结果送回对话，只有超长原文才导出成文件让模型自己读；占位符这一层只有后一种方式——把路径写进桩，模型用 Agent 自带的读文件工具去读。代价是默认目录的 `~` 写法对个别只收绝对路径的工具不够友好，所以建议配成绝对路径。
 - **结构安全靠"原子"**：bili 先把配对的另一半拉进范围、再做回合完整性校验；这里在折叠前就把"调用 + 结果 + 推理"并成不可分割的原子，范围只在原子边界落刀，等价但更直接。
 - **没移植的部分**：规则工具（`acp_rule`）、外部摘要器、提示词包切换、缓存对账面板，以及大量按 issue 逐个打补丁的恢复阶梯——这里保留它们背后的不变量，不保留补丁本身。
@@ -248,7 +248,7 @@ Switchman 的折叠策略直接取自 bili 的 acp-kernel（`kernel/src`）：
 - `usage` 对照行依赖回复事件里的 usage，目前只在 Anthropic 与 Responses 协议的流式回复上输出。
 - 钩子归档是尽力而为：磁盘写满、目录不可写时请求照常折叠，但相应的桩取不回原文（桩里仍保留首尾预览）。magpie 日志里会有钩子的错误。没归档到的单元下次请求会再试。
 - magpie 的热加载只看入口文件（`switchman.middleware.js`）的修改时间。改了其它源码后要 `magpie plugin off` 再 `on`（或 touch 入口文件）才会生效。
-- 摘要压缩支持全部四种协议（Anthropic、Chat Completions、Responses、Gemini），但需要客户端装有注册 `compress` 工具的插件（现成的是 ZCode 插件）。其它 Agent 想用，需要按同样的工具名与约定自行注册。
+- 摘要压缩支持全部四种协议（Anthropic、Chat Completions、Responses、Gemini），但需要客户端装有注册 `compress` 工具的插件（现成的是 [magpie-switchman-zcode-plugin](https://github.com/mrzturn/magpie-switchman-zcode-plugin)）。其它 Agent 想用，需要按同样的工具名与约定自行注册。
 - 会话 id 取自 magpie 的 `ctx.session`（退一步用 `metadata.user_id` 里的 `session_id`）。两者都没有的请求不走摘要模式。
 - 摘要的质量取决于模型：它可能在该折的时候不折，也可能写出偏薄的摘要。规则文本在尽力约束，回执与 `acp_status` 让它看得到结果，但内核没法替它判断"这段是否真的用完了"。
 
@@ -308,4 +308,10 @@ npm test          # Node 18+，无依赖，206 个用例
 
 ## English
 
-Switchman is a plugin for the [magpie](https://github.com/yetone/magpie) gateway that folds context automatically and reversibly. The folding policy comes from [bili](https://github.com/ranxianglei/billion-context)'s acp-kernel, moved into the gateway so it works for any agent on the Anthropic, OpenAI Chat, OpenAI Responses and Gemini protocols. Spent tool output is replaced in place by a deterministic stub (first and last lines plus a content-hashed reference); a Bun hook archives the original on disk first, so the model can read it back with its own file tools. Message count, block order, tool-call pairing and cache breakpoints never change, stubs are byte-stable across turns, and a request with nothing to fold is passed through untouched. See the sections above for installation, options and limits; all option names and log lines are in English.
+Switchman is a plugin for the [magpie](https://github.com/yetone/magpie) gateway that folds context automatically and reversibly. The folding policy comes from [bili](https://github.com/ranxianglei/billion-context)'s acp-kernel, moved into the gateway so it works for any agent on the Anthropic, OpenAI Chat, OpenAI Responses and Gemini protocols. Spent tool output is replaced in place by a deterministic stub (first and last lines plus a content-hashed reference); a Bun hook archives the original on disk first, so the model can read it back with its own file tools. Message count, block order, tool-call pairing and cache breakpoints never change, stubs are byte-stable across turns, and a request with nothing to fold is passed through untouched. For model-authored tiered summarization (T1 → T2 → T3), pair it with the companion ZCode plugin [magpie-switchman-zcode-plugin](https://github.com/mrzturn/magpie-switchman-zcode-plugin). See the sections above for installation, options and limits; all option names and log lines are in English.
+
+---
+
+## 致谢
+
+感谢 [bili](https://github.com/ranxianglei/billion-context) 的 acp-kernel 带来的灵感：让模型自己写摘要、T1 → T2 → T3 逐层蒸馏、确定性的占位符，这些核心思路都来自它。
