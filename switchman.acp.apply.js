@@ -159,6 +159,7 @@ function applySingleRange(ctx) {
   let spanLo = -1;
   let spanHi = -1;
   let namedBlocks = [];
+  let explicitTargetTier = 1;
   if (startIsBlock || endIsBlock) {
     if (!(startIsBlock && endIsBlock)) {
       return { error: `Mixed boundaries ${spec.startId}–${spec.endId}: both must be message refs (m…) or both block ids (b…).` };
@@ -170,9 +171,21 @@ function applySingleRange(ctx) {
       if (n >= lo && n <= hi) namedBlocks.push(b);
     }
     if (namedBlocks.length === 0) return { error: `No active blocks found in range ${spec.startId}–${spec.endId}. Run acp_status to see the block ledger.` };
-    // 块 id 是按创建顺序编号的，范围里的块在历史上从旧到新；跨层混合时以最低层为目标层
-    const loRef = namedBlocks.reduce((m, b) => Math.min(m, refToIndex(b.startRef)), Infinity);
-    const hiRef = namedBlocks.reduce((m, b) => Math.max(m, refToIndex(b.endRef)), 0);
+    // 目标层优先按两端显式点名的活动块定（取较低层），否则退回区间内活动块最低层；
+    // 扫描边界只按不高于目标层的块计算，避免编号夹在中间的更高层块（如 b3–b32 里的 T2 块 b28）把起点拉偏。
+    const startBlock = blockById(state, spec.startId);
+    const endBlock = blockById(state, spec.endId);
+    const boundaryTiers = [];
+    if (startBlock && startBlock.active) boundaryTiers.push(startBlock.tier);
+    if (endBlock && endBlock.active) boundaryTiers.push(endBlock.tier);
+    explicitTargetTier =
+      boundaryTiers.length > 0
+        ? Math.min.apply(null, boundaryTiers)
+        : namedBlocks.reduce((m, b) => Math.min(m, b.tier), 3);
+    const spanBlocks = namedBlocks.filter((b) => b.tier <= explicitTargetTier);
+    if (spanBlocks.length === 0) return { error: `No active blocks found in range ${spec.startId}–${spec.endId}. Run acp_status to see the block ledger.` };
+    const loRef = spanBlocks.reduce((m, b) => Math.min(m, refToIndex(b.startRef)), Infinity);
+    const hiRef = spanBlocks.reduce((m, b) => Math.max(m, refToIndex(b.endRef)), 0);
     spanLo = indexById.get(state.messageRefs.byRef[indexToRef(loRef)]);
     spanHi = indexById.get(state.messageRefs.byRef[indexToRef(hiRef)]);
     // 起止消息可能已被宿主裁掉：退回按 ref 序号找范围里最近存在的消息
@@ -218,7 +231,15 @@ function applySingleRange(ctx) {
     const atom = atomIds[i];
     const aStart = bounds.start[i];
     const aEnd = bounds.end[i];
-    if (atomUnfoldable(messages, atomIds, atom, metaToolNames) || protection.atomProtected[atom]) {
+    const unfoldable = atomUnfoldable(messages, atomIds, atom, metaToolNames);
+    const isProtected = protection.atomProtected[atom];
+    if (unfoldable || isProtected) {
+      // 块蒸馏（b…–b…）跨过的多个块之间天然夹着历次 compress 等元工具调用（不可折原子）；
+      // 保留它们在原位而不在此截断，否则后续块永远无法并入 T2/T3 蒸馏。
+      if (startIsBlock && endIsBlock && unfoldable && !isProtected) {
+        i = aEnd + 1;
+        continue;
+      }
       // 硬边界：在范围开头的跳过；在中间的截断到它之前
       if (members.length === 0 && nested.size === 0) {
         i = aEnd + 1;
@@ -263,14 +284,14 @@ function applySingleRange(ctx) {
   // —— 4. 分层 ——
   const nestedList = Array.from(nested.values());
   let targetTier = 1;
-  for (const b of nestedList) if (b.tier < targetTier) targetTier = b.tier;
-  // 以块 id 为边界时目标层取所指块里的最低层；纯消息范围的目标层恒为 T1
   if (startIsBlock && endIsBlock) {
-    targetTier = namedBlocks.reduce((m, b) => Math.min(m, b.tier), 3);
+    targetTier = explicitTargetTier;
+  } else {
+    for (const b of nestedList) if (b.tier < targetTier) targetTier = b.tier;
   }
   const outputTier = startIsBlock && endIsBlock ? Math.min(3, targetTier + 1) : 1;
-  const consumed = nestedList.filter((b) => b.tier === targetTier);
-  const kept = nestedList.filter((b) => b.tier !== targetTier);
+  const consumed = nestedList.filter((b) => b.tier <= targetTier);
+  const kept = nestedList.filter((b) => b.tier > targetTier);
   if (kept.length > 0) notes.push(`Kept ${kept.length} higher-tier block(s) outside the fold: ${kept.map((b) => b.blockId).join(", ")}.`);
 
   // —— 5. 组装块 ——

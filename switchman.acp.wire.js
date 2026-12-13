@@ -88,8 +88,10 @@ export function assemble(body, cores, slots, view, extra, p) {
   for (let i = 0; i < view.length; i++) {
     const item = view[i];
     if (item.synthetic === "summary") {
-      // 摘要画在它盖住的第一条消息的位置上：排在那条消息之前、且不产生核心消息的消息仍然在它前面
-      if (item.at !== undefined) walkTo(item.at);
+      // 摘要画在它盖住的第一条消息的位置上：排在那条消息之前、且不产生核心消息的消息仍然在它前面。
+      // at 是核心消息的下标，要先换成线协议消息的下标：一条消息里有多个块时核心下标会超过消息总数，
+      // 直接拿它当消息下标走，游标会走到不存在的消息上
+      if (item.at !== undefined && slots[item.at]) walkTo(slots[item.at].msg);
       push(p.synthesized(item.text), { synthetic: true, orig: -1 });
       continue;
     }

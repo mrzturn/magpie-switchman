@@ -149,15 +149,13 @@ function buildView(messages, state, config, metaToolNames, protection) {
     if (at < 0) unplaced.push(b);
     else renderAt.set(at, (renderAt.get(at) || []).concat(b));
   }
-  // compress 调用：最新一次成功的原样保留（它的回执是模型确认「压缩成功」的依据），其余换成短指针
+  // compress 调用：摘要已由块渲染，调用参数换成短指针，不在上下文里重复占一份；
+  // 只有没有对应块的最新一次调用（失败或待定）原样保留，模型可以据此重试
   const isCompressCall = (m) => m.contentType === "tool-call" && metaToolNames.has(m.toolName);
-  let latestOk = null;
   let latestAny = null;
   for (let i = 0; i < messages.length; i++) {
     const m = messages[i];
-    if (!isCompressCall(m)) continue;
-    latestAny = callKeyOf(m.input);
-    if (state.blocks.some((b) => b.callKey === latestAny)) latestOk = latestAny;
+    if (isCompressCall(m)) latestAny = callKeyOf(m.input);
   }
 
   const view = [];
@@ -190,7 +188,7 @@ function buildView(messages, state, config, metaToolNames, protection) {
     if (!ref) {
       // 没有 ref 的消息（system、图片、固定不动的首条消息、compress 调用）：原样进视图，不计入可压缩量
       const plain = withSrc(m, i);
-      rewriteCompressCall(plain, m, state, latestOk, latestAny, isCompressCall);
+      rewriteCompressCall(plain, m, state, latestAny, isCompressCall);
       view.push(plain);
       continue;
     }
@@ -246,13 +244,15 @@ export function callKeyOfContent(input) {
 
 const callKeyOf = (input) => callKeyOfContent(input);
 
-/** 旧的 compress 调用：参数里的摘要换成短指针（摘要本身由块渲染，不必重复出现） */
-function rewriteCompressCall(out, m, state, latestOk, latestAny, isCompressCall) {
+/**
+ * compress 调用：参数里的摘要换成短指针（摘要本身由块渲染，不必重复出现）。
+ * 只有还没有对应块的最新一次调用（失败或待定）原样保留，模型可以据此重试。
+ */
+function rewriteCompressCall(out, m, state, latestAny, isCompressCall) {
   if (!isCompressCall(m)) return;
   const key = callKeyOf(m.input);
   const mine = state.blocks.filter((b) => b.callKey === key);
-  const keep = key === latestOk || (mine.length === 0 && key === latestAny);
-  if (keep) return;
+  if (mine.length === 0 && key === latestAny) return;
   const target = mine.length > 0 ? "summary kept in block " + mine.map((b) => b.blockId).join(", ") : "failed: no block was created";
   out.inputOverride = Object.assign({}, m.input, { content: RETIRED_MARK + " — " + target + ". Use acp_status / decompress to recall." });
 }

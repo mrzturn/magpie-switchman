@@ -5,7 +5,7 @@ import assert from "node:assert/strict";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { resolveSessionsDir, sessionKeyOf, loadSession, saveSession, saveUsage, extendsHistory, resetSession, collectSessionGarbage, resetSessionCaches } from "../switchman.session.js";
+import { resolveSessionsDir, sessionKeyOf, loadSession, saveSession, saveUsage, compareHistory, extendsHistory, resetSession, collectSessionGarbage, resetSessionCaches } from "../switchman.session.js";
 import { ensureKernelPublished, resolveKernelRoot, resetPublishState, kernelFiles } from "../switchman.kernel-publish.js";
 
 const PLUGIN_DIR = path.resolve(new URL("..", import.meta.url).pathname);
@@ -78,12 +78,22 @@ test("会话存储：只追加新消息，旧消息不被改写；缓存只读�
   assert.deepEqual(loadSession(root, "s1").messages, third);
 });
 
-test("历史续写判定：上次历史是本次的前缀才算续写", () => {
-  assert.equal(extendsHistory([], ["a"]), true);
-  assert.equal(extendsHistory(["a"], ["a", "b"]), true);
-  assert.equal(extendsHistory(["a", "b"], ["a", "b"]), true);
-  assert.equal(extendsHistory(["a", "b"], ["a"]), false, "变短不算");
-  assert.equal(extendsHistory(["a", "b"], ["a", "x", "b"]), false, "中间被改不算");
+test("历史续写判定：纯追加、插入提醒与容忍零星缺失算续写；根替换与大段回退算重置", () => {
+  assert.equal(compareHistory([], ["a"]), "extend");
+  assert.equal(compareHistory(["a"], ["a", "b"]), "extend");
+  assert.equal(compareHistory(["a", "b"], ["a", "b"]), "extend");
+  assert.equal(compareHistory(["a", "b"], ["a", "x", "b"]), "extend", "中间插入系统提醒仍算续写");
+  assert.equal(extendsHistory(["a", "b"], ["a"]), false, "极短历史变短不算续写");
+  assert.equal(compareHistory(["a", "b", "c", "d", "e"], ["x", "b", "c", "d", "e"]), "reset", "会话根被替换必须重置");
+  // 模拟 12 条主历史里辅助请求少了 2 条中间 reminder、末尾多了 3 条辅助消息
+  const main = Array.from({ length: 12 }, (_, i) => "m" + i);
+  const aux = [main[0], main[1], main[2], main[3], ...main.slice(5, 11), "aux1", "aux2", "aux3"];
+  assert.equal(compareHistory(main, aux), "tolerated");
+  assert.equal(extendsHistory(main, aux), true);
+  // 模拟宿主自压缩（20 条只剩 2 条）与大段回退（20 条丢 8 条）→ 必须重置
+  const long = Array.from({ length: 20 }, (_, i) => "h" + i);
+  assert.equal(compareHistory(long, [long[0], "summary"]), "reset");
+  assert.equal(compareHistory(long, long.slice(0, 12)), "reset");
 });
 
 test("会话存储：重置后目录消失，下一次按新会话读不到任何旧状态", () => {

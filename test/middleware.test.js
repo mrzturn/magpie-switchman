@@ -212,6 +212,19 @@ test("onEvent：有统计时把真实的输入 token 数与估算值对照打出
   }
 });
 
+test("onEvent：统计里不带缓存字段时如实说没上报，不打印误导性的 cache read 0", () => {
+  // 实测里事件 usage 不带缓存字段，而上游其实命中了：打印 0 会让人误判成缓存丢了
+  const body = foldable("anthropic");
+  const ctx = ctxOf({}, "anthropic", "zcode");
+  capture(() => onRequest(body, ctx));
+  const bare = capture(() => onEvent({ type: "message_start", message: { usage: { input_tokens: 257000, output_tokens: 1 } } }, ctx));
+  assert.equal(bare.logs.length, 1);
+  const line = bare.logs[0][1];
+  assert.ok(line.includes("actual input 257k tok"), line);
+  assert.ok(line.includes("cache read not reported"), line);
+  assert.equal(line.includes("cache read 0"), false, line);
+});
+
 test("默认配置下，典型对话里只有历史区的大结果被折，新鲜区里的大结果仍是原文", () => {
   const script = typicalScript();
   const body = render(script, "anthropic", { maxTokens: 4000 });

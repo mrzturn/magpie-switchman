@@ -82,7 +82,7 @@ for (const protocol of PROTOCOLS) {
     for (const kept of ["pA", "pB", "pC"]) assert.equal(all.some((t) => t.includes(kept + " 000001")), true, kept + " 应当留着");
   });
 
-  test(`${protocol}：旧的 compress 调用换成 retired 短指针，最新一次成功的原样保留`, () => {
+  test(`${protocol}：成功的 compress 调用都换成 retired 短指针（摘要由块渲染，不重复占上下文）`, () => {
     const content1 = "m00001–m00002\n" + "A".repeat(200);
     const content2 = "m00003–m00004\n" + "B".repeat(200);
     const script = [
@@ -109,6 +109,39 @@ for (const protocol of PROTOCOLS) {
     const args = compressArgsOf(out, protocol);
     assert.equal(args.length, 2);
     assert.ok(args[0].startsWith(RETIRED) && args[0].includes("block b1"), protocol + ": 旧调用换成短指针: " + args[0]);
-    assert.equal(args[1], content2, protocol + ": 最新一次成功的调用原样保留");
+    assert.ok(args[1].startsWith(RETIRED) && args[1].includes("block b2"), protocol + ": 最新一次成功的调用也换成短指针: " + args[1]);
+    // 摘要本身仍在视图里（由块渲染），只是不再在调用参数里重复
+    const all = texts(out, protocol);
+    assert.equal(all.some((t) => t.includes("B".repeat(200))), true, protocol + ": b2 的摘要应在视图里");
+  });
+
+  test(`${protocol}：被盖住的消息排在多块消息后面时，摘要落在原位、原文不再发送`, () => {
+    // 一条消息里有多个块时，核心消息数会超过线协议消息数。摘要的 at 是核心下标，
+    // 直接当消息下标用会走到不存在的消息上（anthropic 抛错 → 钩子 fail-open → 摘要整体失效）
+    const script = [
+      { user: "first task" },
+      { calls: [1, 2, 3, 4].map((i) => ({ tool: "Read", input: { file_path: "p" + i + ".js" }, result: toolText(300, "p" + i) })) },
+      { tool: "Bash", input: { command: "test" }, result: toolText(300, "after1") },
+      { tool: "Bash", input: { command: "test2" }, result: toolText(300, "after2") },
+      { tool: "Bash", input: { command: "test3" }, result: toolText(300, "after3") },
+      { user: "latest" },
+    ];
+    const body = render(script, protocol);
+    const { cores, slots } = toCore(protocol, body);
+    const state = initialAcpState();
+    const turn = (st) => processTurn({ messages: cores, state: st, config: CONFIG, limit: LIMIT, tokenCount: 100000, tokenCountSource: "usage", compressToolName: COMPRESS, injectNudge: false });
+    turn(state);
+    const refOf = (tag) => state.messageRefs.byRaw[cores.find((c) => c.text.includes(tag + " 000001")).id];
+    const a = applyCompression({ state, messages: cores, ranges: [{ startId: refOf("after2"), endId: refOf("after2"), summary: "S".repeat(200) }], config: CONFIG, metaToolNames: new Set([COMPRESS]), callKey: "c_late", now: 1 });
+    assert.equal(a.outcome, "applied", a.result);
+    const out = applyViewOf(protocol, body, cores, slots, turn(a.state).view, { nudgeText: "NUDGE" });
+    assertStillValid(out, protocol, body, protocol);
+    const all = texts(out, protocol);
+    assert.equal(all.some((t) => t.includes("after2 000001")), false, protocol + ": 被块盖住的原文不再发送");
+    // 摘要落在它盖住的位置附近：第一批结果之后、after3 之前
+    //（gemini 把合成的 user 内容并进前一条 user 消息时按它的惯例把文本排在最前）
+    const at = all.findIndex((t) => t.includes("S".repeat(200)));
+    assert.ok(at > all.findIndex((t) => t.includes("p4 000001")) && at < all.findIndex((t) => t.includes("after3 000001")), protocol + ": 摘要位置不对");
+    assert.equal(all[all.length - 1].includes("NUDGE"), true, protocol + ": nudge 在最后");
   });
 }

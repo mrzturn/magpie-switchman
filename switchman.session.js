@@ -114,12 +114,55 @@ export function loadSession(root, key) {
   return { dir, state, messages, order: store.order, usage: readJson(path.join(dir, "usage.json")), meta: readJson(path.join(dir, "meta.json")) };
 }
 
-/** 新消息的 id 是否只是在上次历史后面续写 */
+/** 最长递增子序列长度（O(n log n)）：统计 prevIds 中有多少条按原有顺序仍出现在 ids 里 */
+function lisLength(seq) {
+  const tails = [];
+  for (let i = 0; i < seq.length; i++) {
+    const x = seq[i];
+    let lo = 0;
+    let hi = tails.length;
+    while (lo < hi) {
+      const mid = (lo + hi) >> 1;
+      if (tails[mid] < x) lo = mid + 1;
+      else hi = mid;
+    }
+    tails[lo] = x;
+  }
+  return tails.length;
+}
+
+/**
+ * 比较新请求的消息 id 序列与上次落盘的序列：
+ *   - "extend"：上次全部 id 按原顺序都在新列表里（纯追加、重试，或中间插入系统提醒）。
+ *   - "tolerated"：首条会话根仍在，绝大部分旧 id 保序留存，只缺零星几条
+ *     （例如同 sessionId 下的记忆提取辅助请求少了 1~2 条 system-reminder，或宿主临时移除零星提醒）。
+ *   - "reset"：首条会话根消失，或缺失比例/条数过大（宿主自压缩、大幅回退、换话题）。
+ */
+export function compareHistory(prevIds, ids) {
+  if (!prevIds || prevIds.length === 0) return "extend";
+  if (!ids || ids.length === 0) return "reset";
+  const pos = new Map();
+  for (let i = 0; i < ids.length; i++) {
+    if (!pos.has(ids[i])) pos.set(ids[i], i);
+  }
+  // 会话根（首条消息）不在新列表里 → 视为历史被重写（例如宿主自压缩替换了开头）
+  if (!pos.has(prevIds[0])) return "reset";
+  const seq = [];
+  for (let i = 0; i < prevIds.length; i++) {
+    const p = pos.get(prevIds[i]);
+    if (p !== undefined) seq.push(p);
+  }
+  const kept = lisLength(seq);
+  const lost = prevIds.length - kept;
+  if (lost === 0) return "extend";
+  const maxLost = Math.min(30, Math.floor(prevIds.length * 0.25));
+  if (kept >= 3 && lost <= maxLost) return "tolerated";
+  return "reset";
+}
+
+/** 新消息的 id 是否仍是上次历史的延续（包含纯追加、插入提醒与容忍零星缺失） */
 export function extendsHistory(prevIds, ids) {
-  if (!prevIds || prevIds.length === 0) return true;
-  if (prevIds.length > ids.length) return false;
-  for (let i = 0; i < prevIds.length; i++) if (prevIds[i] !== ids[i]) return false;
-  return true;
+  return compareHistory(prevIds, ids) !== "reset";
 }
 
 /** 历史被重写（宿主自己做了压缩、用户回退/分叉）：整个会话目录推倒重来，ref 从头编 */

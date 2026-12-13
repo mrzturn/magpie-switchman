@@ -478,7 +478,7 @@ test("Anthropic 适配：折叠后的请求体结构合法，摘要、系统提�
   assert.ok(out.messages.some((m) => blocksOf(m).some((c) => tagged(c).startsWith('<acp tokens="'))), "可见消息带标签");
 });
 
-test("Anthropic 适配：旧的 compress 调用在视图里换成短指针，最新一次成功的原样保留", () => {
+test("Anthropic 适配：成功的 compress 调用在视图里都换成短指针，没有块的最新一次调用原样保留", () => {
   const b = body(6, 100);
   let state = initialAcpState();
   const push = (id, content) => {
@@ -496,11 +496,11 @@ test("Anthropic 适配：旧的 compress 调用在视图里换成短指针，最
   const a1 = applyCompression({ state, messages: anthropicToCore(b).cores, ranges: [{ startId: "m00001", endId: "m00002", summary: "S".repeat(300) }], config: loose, metaToolNames: new Set([COMPRESS_TOOL]), callKey: callKeyOfContent({ content: content1 }), now: 1 });
   assert.equal(a1.outcome, "applied", a1.result);
   state = a1.state;
-  // 最新一次成功的调用：原样保留
+  // 成功的调用：摘要已由块渲染，调用参数换成短指针，不在上下文里重复占一份
   const keep = run(b, state, 3000);
   const call1 = keep.view.find((v) => v.toolCallId === "call1");
-  assert.equal(call1.inputOverride, undefined);
-  // 又一次成功的调用之后，前一次就成了旧的
+  assert.match(call1.inputOverride.content, /retired compress call\] — summary kept in block b1/);
+  // 又一次成功的调用
   push("call2", "m00003–m00004\n" + "T".repeat(300));
   run(b, state, 4000);
   const a2 = applyCompression({ state, messages: anthropicToCore(b).cores, ranges: [{ startId: "m00003", endId: "m00004", summary: "T".repeat(300) }], config: loose, metaToolNames: new Set([COMPRESS_TOOL]), callKey: callKeyOfContent({ content: content2 }), now: 2 });
@@ -510,7 +510,42 @@ test("Anthropic 适配：旧的 compress 调用在视图里换成短指针，最
   const old = r.view.find((v) => v.toolCallId === "call1");
   assert.match(old.inputOverride.content, /retired compress call\] — summary kept in block b1/);
   const newest = r.view.find((v) => v.toolCallId === "call2");
-  assert.equal(newest.inputOverride, undefined);
+  assert.match(newest.inputOverride.content, /retired compress call\] — summary kept in block b2/);
+  // 还没有块的最新一次调用（失败或待定）：原样保留，模型可以据此重试
+  const pending = "m00005–m00006\n" + "P".repeat(300);
+  push("call3", pending);
+  const pendingView = run(b, state, 6000).view.find((v) => v.toolCallId === "call3");
+  assert.equal(pendingView.inputOverride, undefined);
+  assert.equal(pendingView.input.content, pending);
+});
+
+test("Anthropic 适配：宿主把被盖住的消息裁掉后，摘要按 ref 序号插回原位（块不会悄悄消失）", () => {
+  const b = body(6, 100);
+  const loose = resolveAcpConfig({ minCompressRange: 0, preserveRecentMessages: 1, preserveRecentTokens: 0 });
+  let state = initialAcpState();
+  run(b, state, 1000); // 先跑一遍，给消息分配 ref
+  // 块盖住第一轮工具往返（m00001–m00002）
+  const content = "m00001–m00002\n" + "S".repeat(300);
+  const a = applyCompression({ state, messages: anthropicToCore(b).cores, ranges: [{ startId: "m00001", endId: "m00002", summary: "S".repeat(300) }], config: loose, metaToolNames: new Set([COMPRESS_TOOL]), callKey: callKeyOfContent({ content }), now: 1 });
+  assert.equal(a.outcome, "applied", a.result);
+  const withCall = { ...b, messages: b.messages.concat([
+    { role: "assistant", content: [{ type: "tool_use", id: "call1", name: COMPRESS_TOOL, input: { content } }] },
+    { role: "user", content: [{ type: "tool_result", tool_use_id: "call1", content: "[Compressed m00001–m00002 → 1 block(s), ~41 tokens saved.]" }] },
+    { role: "assistant", content: "ok" },
+  ]) };
+  // 正常请求：块画在它盖住的第一条消息处，调用换成短指针
+  const r = run(withCall, a.state, 1000, loose);
+  assert.equal(r.view.some((v) => v.synthetic === "summary"), true, "块应画在视图里");
+  assert.match(r.view.find((v) => v.toolCallId === "call1").inputOverride.content, /summary kept in block b1/);
+  // 宿主把被盖住的那一轮删了：摘要仍在视图里（按 ref 序号插回原位），调用照样是短指针
+  const trimmed = { ...withCall, messages: withCall.messages.filter((m) => !JSON.stringify(m.content).includes('"c0"')) };
+  assert.equal(trimmed.messages.length, withCall.messages.length - 2);
+  const t = run(trimmed, a.state, 1000, loose);
+  const summaries = t.view.filter((v) => v.synthetic === "summary");
+  assert.equal(summaries.length, 1, "摘要不应消失");
+  assert.equal(summaries[0].blockId, "b1");
+  assert.ok(t.view.indexOf(summaries[0]) < t.view.findIndex((v) => v.contentType === "tool-result"), "摘要插在第一条工具结果之前");
+  assert.match(t.view.find((v) => v.toolCallId === "call1").inputOverride.content, /summary kept in block b1/);
 });
 
 test("工具执行：compress / decompress / search_context / acp_status 串起来跑一遍", () => {
@@ -551,3 +586,68 @@ test("工具执行：compress / decompress / search_context / acp_status 串起�
   assert.equal(big.truncated, true);
   assert.match(big.text, /truncated at m\d+/);
 });
+
+test("块蒸馏：块之间夹着 compress 元调用和已升层的块时，整段同层块仍可一次蒸馏且不误吞高层块", () => {
+  const b = body(20, 400);
+  const loose = resolveAcpConfig({ minCompressRange: 0, preserveRecentMessages: 1, preserveRecentTokens: 0 });
+  const meta = new Set([COMPRESS_TOOL]);
+  const pushCompress = (id, content) => {
+    b.messages.push({ role: "assistant", content: [{ type: "tool_use", id, name: COMPRESS_TOOL, input: { content } }] });
+    b.messages.push({ role: "user", content: [{ type: "tool_result", tool_use_id: id, content: "[Compressed → 1 block(s)]" }] });
+  };
+  let state = initialAcpState();
+  run(b, state, 1000, loose);
+  // 连续建 3 个 T1 块，并在它们之后插入真实的 compress 元调用与新一轮消息
+  const c1 = applyCompression({ state, messages: anthropicToCore(b).cores, ranges: [{ startId: "m00001", endId: "m00006", summary: "A".repeat(300) }], config: loose, metaToolNames: meta, now: 1 });
+  assert.equal(c1.outcome, "applied", c1.result);
+  state = c1.state;
+  pushCompress("meta1", "m00001–m00006\n" + "A".repeat(300));
+  b.messages.push({ role: "assistant", content: [{ type: "tool_use", id: "x1", name: "Bash", input: { command: "echo x1" } }] });
+  b.messages.push({ role: "user", content: [{ type: "tool_result", tool_use_id: "x1", content: "X".repeat(400) }] });
+  run(b, state, 2000, loose);
+
+  const c2 = applyCompression({ state, messages: anthropicToCore(b).cores, ranges: [{ startId: "m00007", endId: "m00014", summary: "B".repeat(300) }], config: loose, metaToolNames: meta, now: 2 });
+  assert.equal(c2.outcome, "applied", c2.result);
+  state = c2.state;
+  pushCompress("meta2", "m00007–m00014\n" + "B".repeat(300));
+  b.messages.push({ role: "assistant", content: [{ type: "tool_use", id: "x2", name: "Bash", input: { command: "echo x2" } }] });
+  b.messages.push({ role: "user", content: [{ type: "tool_result", tool_use_id: "x2", content: "Y".repeat(400) }] });
+  run(b, state, 3000, loose);
+
+  const c3 = applyCompression({ state, messages: anthropicToCore(b).cores, ranges: [{ startId: "m00015", endId: "m00024", summary: "C".repeat(300) }], config: loose, metaToolNames: meta, now: 3 });
+  assert.equal(c3.outcome, "applied", c3.result);
+  state = c3.state;
+
+  // 把 b1–b2 蒸馏成 T2 块 b4（中间隔着 meta1 元调用）
+  const d1 = applyCompression({ state, messages: anthropicToCore(b).cores, ranges: [{ startId: "b1", endId: "b2", summary: "T2_FIRST".repeat(40) }], config: loose, metaToolNames: meta, now: 4 });
+  assert.equal(d1.outcome, "applied", d1.result);
+  state = d1.state;
+  const b4 = state.blocks.find((x) => x.blockId === "b4");
+  assert.equal(b4.tier, 2);
+  assert.equal(state.blocks.find((x) => x.blockId === "b1").active, false, "b1 应被 b4 吸收");
+  assert.equal(state.blocks.find((x) => x.blockId === "b2").active, false, "b2 应被 b4 吸收");
+
+  // 再建一个 T1 块 b5，使其块编号（b3、b5）夹着已升层的 T2 块 b4，且中间仍有 meta2 元调用
+  const c5 = applyCompression({ state, messages: anthropicToCore(b).cores, ranges: [{ startId: "m00025", endId: "m00034", summary: "D".repeat(300) }], config: loose, metaToolNames: meta, now: 5 });
+  assert.equal(c5.outcome, "applied", c5.result);
+  state = c5.state;
+
+  const d2 = applyCompression({ state, messages: anthropicToCore(b).cores, ranges: [{ startId: "b3", endId: "b5", summary: "T2_SECOND".repeat(40) }], config: loose, metaToolNames: meta, now: 6 });
+  assert.equal(d2.outcome, "applied", d2.result);
+  state = d2.state;
+  const b6 = state.blocks.find((x) => x.blockId === "b6");
+  assert.equal(b6.tier, 2, "应生成第二个 T2 块 b6");
+  assert.equal(state.blocks.find((x) => x.blockId === "b3").active, false, "b3 应被 b6 吸收");
+  assert.equal(state.blocks.find((x) => x.blockId === "b5").active, false, "b5 应被 b6 吸收");
+  assert.equal(state.blocks.find((x) => x.blockId === "b4").active, true, "夹在编号区间里的 T2 块 b4 不应被降级或误吞");
+
+  // 最后把两个 T2 块（b4–b6）进一步蒸馏成 T3 块 b7
+  const d3 = applyCompression({ state, messages: anthropicToCore(b).cores, ranges: [{ startId: "b4", endId: "b6", summary: "T3_TOP".repeat(40) }], config: loose, metaToolNames: meta, now: 7 });
+  assert.equal(d3.outcome, "applied", d3.result);
+  state = d3.state;
+  const b7 = state.blocks.find((x) => x.blockId === "b7");
+  assert.equal(b7.tier, 3, "b4–b6 应蒸馏为 T3 块");
+  assert.equal(state.blocks.find((x) => x.blockId === "b4").active, false);
+  assert.equal(state.blocks.find((x) => x.blockId === "b6").active, false);
+});
+

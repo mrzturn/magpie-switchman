@@ -16,9 +16,38 @@ import { fileURLToPath } from "node:url";
 import { resolveOptions } from "./switchman.options.js";
 import { planRequest, scopeFor } from "./switchman.plan.js";
 import { resolveArchiveDir, archiveText, maybeCollectGarbage } from "./switchman.archive.js";
-import { runSummaryRequest, recordUsage, formatSummaryLog } from "./switchman.gateway.js";
+import { runSummaryRequest, recordUsage, formatSummaryLog, sessionKeyOfCtx } from "./switchman.gateway.js";
 
 const PLUGIN_DIR = path.dirname(fileURLToPath(import.meta.url));
+// 按会话记下最近在途请求是否应该写回 usage.json，挡住侧路/非摘要辅助请求的响应污染主会话读数
+const USAGE_GATE_TTL_MS = 10 * 60 * 1000;
+const USAGE_GATE_MAX = 32;
+const usageGate = new Map();
+
+function pushUsageGate(key, allow, now) {
+  if (!key) return;
+  const q = usageGate.get(key) || [];
+  const cutoff = now - USAGE_GATE_TTL_MS;
+  while (q.length > 0 && q[0].ts < cutoff) q.shift();
+  q.push({ ts: now, allow });
+  if (q.length > USAGE_GATE_MAX) q.shift();
+  usageGate.set(key, q);
+}
+
+function shouldRecordUsage(key, now) {
+  if (!key) return true;
+  const q = usageGate.get(key);
+  if (!q || q.length === 0) return true;
+  const cutoff = now - USAGE_GATE_TTL_MS;
+  while (q.length > 0 && q[0].ts < cutoff) q.shift();
+  if (q.length === 0) {
+    usageGate.delete(key);
+    return true;
+  }
+  const entry = q.shift();
+  if (q.length === 0) usageGate.delete(key);
+  return entry.allow;
+}
 
 function log(msg) {
   console.log("switchman " + msg);
@@ -34,8 +63,10 @@ export async function onRequest(body, ctx) {
     const label = ctx.agent + "/" + protocol;
 
     // —— 摘要压缩 ——
+    const sessionKey = sessionKeyOfCtx(ctx, body);
     const summary = runSummaryRequest({ body, ctx, o, protocol, now: start, pluginDir: PLUGIN_DIR });
     if (summary) {
+      pushUsageGate(sessionKey, summary.recordUsage !== false, start);
       summary.info.ms = Date.now() - start;
       if (o.log === "always" || (o.log === "fold" && (summary.info.nudge || summary.info.folded || summary.info.blocks))) {
         log(label + " " + formatSummaryLog(summary.info));
@@ -43,6 +74,7 @@ export async function onRequest(body, ctx) {
       // 不改请求体也得让 magpie 知道我们处理过了：返回同一个对象即可
       return summary.body;
     }
+    pushUsageGate(sessionKey, false, start);
 
     // —— 归档（CCR）：给宿主的超时留三成余量，到点就停，没归档到的单元下次请求还会再试 ——
     const plan = planRequest(body, protocol, ctx.model, o);
@@ -67,6 +99,8 @@ export async function onResponse(body, ctx) {
     const o = resolveOptions(ctx.options);
     const protocol = scopeFor(o, ctx.protocol, ctx.agent);
     if (protocol === null || o.mode !== "fold") return;
+    const sessionKey = sessionKeyOfCtx(ctx, null);
+    if (!shouldRecordUsage(sessionKey, Date.now())) return;
     recordUsage({ body, ctx, o, protocol });
   } catch (e) {
     // 记不下 usage 就退回估算，不影响响应

@@ -109,6 +109,17 @@ export function usageOf(usage) {
   return { input: num(usage.input_tokens), cached: num(details && details.cached_tokens) + num(usage.cached_tokens) };
 }
 
+/** 这次 usage 里有没有哪一处上报了缓存命中数；一处都没有就如实说「未上报」，不要打成 0 误导人 */
+function reportsCache(usage) {
+  const details = usage.input_tokens_details || usage.prompt_tokens_details;
+  return (
+    typeof usage.cache_read_input_tokens === "number" ||
+    typeof usage.cache_creation_input_tokens === "number" ||
+    typeof usage.cached_tokens === "number" ||
+    !!(details && typeof details.cached_tokens === "number")
+  );
+}
+
 /** 从回复事件里读出真实的输入 token 数，对照估算值打一行（只在本次请求有统计时才工作） */
 export function onEvent(ev, ctx) {
   try {
@@ -124,7 +135,7 @@ export function onEvent(ev, ctx) {
       "switchman usage: actual input " +
         k(u.input) +
         " tok (cache read " +
-        k(u.cached) +
+        (reportsCache(usage) ? k(u.cached) : "not reported") +
         ") · estimated after " +
         k(st.after) +
         ", before " +

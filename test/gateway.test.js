@@ -10,6 +10,9 @@ import { resolveOptions } from "../switchman.options.js";
 import { resetSessionCaches } from "../switchman.session.js";
 import { resetPublishState } from "../switchman.kernel-publish.js";
 import { runSummaryRequest, recordUsage, pickCompressTool, sessionKeyOfCtx, formatSummaryLog } from "../switchman.gateway.js";
+import { onRequest, onResponse } from "../switchman.hooks.js";
+import { loadSession, saveSession } from "../switchman.session.js";
+import { applyCompression } from "../switchman.acp.index.js";
 import { toolText } from "./fixtures.js";
 
 const PLUGIN_DIR = path.resolve(new URL("..", import.meta.url).pathname);
@@ -202,4 +205,112 @@ test("性能：两千多条消息的请求在半秒内处理完", () => {
   const ms = performance.now() - t0;
   assert.ok(out.info.messages > 2000, "消息数: " + out.info.messages);
   assert.ok(ms < 500, "耗时 " + ms.toFixed(0) + "ms");
+});
+
+test("F9：同 sessionId 的侧路辅助请求（缺 system-reminder 且工具声明暴涨）只读复用块、不重置、不污染 usage", async () => {
+  const dir = tmpDir();
+  const o = options(dir);
+  const hookOpts = { mode: "fold", scope: "anthropic", archiveDir: o.archiveDir, sessionsDir: o.sessionsDir, kernelDir: o.kernelDir, log: "off" };
+  const ctx = { protocol: "anthropic", agent: "zcode", model: "glm-5.4", session: "s-f9", options: hookOpts };
+
+  // 1. 构造含前部 system-reminder 的主请求并写入 1 个摘要块
+  const main1 = body(12, 600);
+  main1.messages[0] = {
+    role: "user",
+    content: [
+      { type: "text", text: "<system-reminder>env</system-reminder>" },
+      { type: "text", text: "<system-reminder>deferred tools list</system-reminder>" },
+      { type: "text", text: "请分析仓库结构" },
+    ],
+  };
+  const r1 = await onRequest(main1, ctx);
+  assert.ok(r1);
+  await onResponse({ usage: { input_tokens: 45000, output_tokens: 200 } }, ctx);
+
+  // 用主会话建一个覆盖前 6 轮的摘要块
+  const sessBefore = loadSession(o.sessionsDir, "s-f9");
+  assert.ok(sessBefore);
+  const comp = applyCompression({
+    state: sessBefore.state,
+    messages: sessBefore.messages,
+    ranges: [{ startId: "m00004", endId: "m00014", topic: "前几轮探查", summary: "已确认仓库的目录结构与入口文件，记录了关键路径、配置加载顺序以及各模块之间的调用关系，供后续步骤直接引用。" }],
+    config: Object.assign({}, sessBefore.meta.config, { minCompressRange: 0 }),
+  });
+  assert.equal(comp.blocksCreated, 1, comp.result);
+  saveSession(o.sessionsDir, "s-f9", { state: comp.state, cores: sessBefore.messages, meta: sessBefore.meta });
+
+  // 2. 侧路记忆提取请求：少了前部 deferred tools reminder，末尾追加提取提示，且 tools 暴涨到 120 个 (>50KB)
+  const aux = JSON.parse(JSON.stringify(main1));
+  aux.messages[0].content.splice(1, 1);
+  aux.messages.push({ role: "assistant", content: "ok" });
+  aux.messages.push({ role: "user", content: "You are now acting as the memory extraction subagent." });
+  const extraTools = Array.from({ length: 120 }, (_, i) => ({
+    name: "extra_tool_" + i,
+    description: "x".repeat(450),
+    input_schema: { type: "object", properties: { arg: { type: "string" } } },
+  }));
+  aux.tools = aux.tools.concat(extraTools);
+
+  const auxOut = runSummaryRequest({ body: aux, ctx: ctxFor("s-f9"), o, protocol: "anthropic", pluginDir: PLUGIN_DIR });
+  assert.equal(auxOut.info.generation, "sidecar");
+  assert.equal(auxOut.recordUsage, false);
+  assert.equal(auxOut.info.blocks, 1, "侧路请求同样复用主会话已有摘要块");
+  assert.equal(auxOut.info.nudge, null, "侧路请求不注入 nudge");
+
+  // 经过 hooks.onRequest + onResponse 时，侧路请求 266K 的实报 usage 不得覆写主会话的 usage.json
+  await onRequest(JSON.parse(JSON.stringify(aux)), ctx);
+  await onResponse({ usage: { input_tokens: 266000, output_tokens: 80 } }, ctx);
+  const sessAfterAux = loadSession(o.sessionsDir, "s-f9");
+  assert.equal(sessAfterAux.state.blocks.length, 1, "主会话块未被清除");
+  assert.equal(sessAfterAux.usage.input, 45000, "主会话 usage 不被 266K 污染");
+  assert.deepEqual(sessAfterAux.order, sessBefore.order, "主会话 history.json 不被辅助尾巴改写");
+
+  // 3. 没带 compress 工具的小辅助请求（如标题生成）：其响应也不污染主会话 usage
+  const titleReq = { model: "glm-5.4", messages: [{ role: "user", content: "generate title" }] };
+  const titleRes = await onRequest(titleReq, ctx);
+  assert.equal(titleRes, undefined);
+  await onResponse({ usage: { input_tokens: 300, output_tokens: 10 } }, ctx);
+  assert.equal(loadSession(o.sessionsDir, "s-f9").usage.input, 45000, "无 compress 请求不污染 usage");
+
+  // 4. 下一轮主请求恢复带回 deferred tools reminder 并追加一轮对话：continue 且块完好
+  const main2 = JSON.parse(JSON.stringify(main1));
+  main2.messages.push({ role: "assistant", content: "已完成分析" });
+  main2.messages.push({ role: "user", content: "继续下一步" });
+  const r2 = runSummaryRequest({ body: main2, ctx: ctxFor("s-f9"), o, protocol: "anthropic", pluginDir: PLUGIN_DIR });
+  assert.equal(r2.info.generation, "continue");
+  assert.equal(r2.info.blocks, 1);
+  assert.ok(texts(r2.body).some((t) => t.includes("已确认仓库的目录结构与入口文件")), "主会话摘要块仍生效");
+});
+
+test("F9：主会话偶发移除零星中间提醒（非 sidecar）仍按 continue 续接、不丢摘要块", () => {
+  const dir = tmpDir();
+  const o = options(dir);
+  const ctx = ctxFor("s-tol");
+  const main1 = body(12, 600);
+  main1.messages[0] = {
+    role: "user",
+    content: [
+      { type: "text", text: "<system-reminder>root</system-reminder>" },
+      { type: "text", text: "<system-reminder>ephemeral</system-reminder>" },
+      { type: "text", text: "start" },
+    ],
+  };
+  send(main1, ctx, o);
+  const s0 = loadSession(o.sessionsDir, "s-tol");
+  const comp = applyCompression({
+    state: s0.state,
+    messages: s0.messages,
+    ranges: [{ startId: "m00004", endId: "m00014", topic: "早期步骤", summary: "保留早期探查摘要，用于验证主会话偶发移除零星中间提醒之后仍按 continue 续接、不丢已创建的摘要块与 ref。" }],
+    config: Object.assign({}, s0.meta.config, { minCompressRange: 0 }),
+  });
+  assert.equal(comp.blocksCreated, 1, comp.result);
+  saveSession(o.sessionsDir, "s-tol", { state: comp.state, cores: s0.messages, meta: s0.meta });
+
+  const main2 = JSON.parse(JSON.stringify(main1));
+  main2.messages[0].content.splice(1, 1);
+  main2.messages.push({ role: "assistant", content: "done" });
+  main2.messages.push({ role: "user", content: "next" });
+  const out = send(main2, ctx, o);
+  assert.equal(out.info.generation, "continue");
+  assert.equal(out.info.blocks, 1);
 });

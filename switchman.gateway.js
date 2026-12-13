@@ -16,7 +16,7 @@ import { planRequest } from "./switchman.plan.js";
 import { applyPlan } from "./switchman.kernel.js";
 import { resolveArchiveDir, archiveText } from "./switchman.archive.js";
 import * as PROTO from "./switchman.acp.protocols.js";
-import { resolveSessionsDir, sessionKeyOf, loadSession, saveSession, saveUsage, extendsHistory, resetSession, collectSessionGarbage, initialAcpState } from "./switchman.session.js";
+import { resolveSessionsDir, sessionKeyOf, loadSession, saveSession, saveUsage, compareHistory, resetSession, collectSessionGarbage, initialAcpState } from "./switchman.session.js";
 import { ensureKernelPublished, resolveKernelRoot } from "./switchman.kernel-publish.js";
 import { resolveAcpConfig, processTurn, renderNudgeText, buildCompressSystemPrompt, isAcpState } from "./switchman.acp.index.js";
 
@@ -66,6 +66,38 @@ function sameIds(a, b) {
   return true;
 }
 
+/** 估算请求工具声明的数量与字节数，用于识别同 sessionId 下把全量工具展开的侧路辅助请求（如记忆提取） */
+function toolsStatsOf(body) {
+  const list = body && Array.isArray(body.tools) ? body.tools : null;
+  if (!list || list.length === 0) return { count: 0, bytes: 0 };
+  let count = 0;
+  for (let i = 0; i < list.length; i++) {
+    const t = list[i];
+    if (t && Array.isArray(t.functionDeclarations)) count += t.functionDeclarations.length;
+    else count++;
+  }
+  let bytes = 0;
+  try {
+    bytes = JSON.stringify(list).length;
+  } catch (e) {
+    bytes = 0;
+  }
+  return { count, bytes };
+}
+
+/**
+ * 是否为借用主会话 sessionId 的侧路辅助请求（如记忆提取关闭延迟加载后把全部工具展开）：
+ * 工具声明体量相对主线基线单步激增。侧路请求只读复用已有摘要视图，不发 nudge、不改写主会话、不写 usage。
+ */
+function isSidecarRequest(sess, toolsStats) {
+  if (!sess || !sess.meta) return false;
+  const baseBytes = typeof sess.meta.toolsBytes === "number" ? sess.meta.toolsBytes : 0;
+  const baseCount = typeof sess.meta.toolsCount === "number" ? sess.meta.toolsCount : 0;
+  if (baseBytes > 0 && toolsStats.bytes >= baseBytes * 2 && toolsStats.bytes - baseBytes >= 50000) return true;
+  if (baseCount > 0 && toolsStats.count >= baseCount * 2 && toolsStats.count - baseCount >= 50) return true;
+  return false;
+}
+
 function fmtK(n) {
   return n >= 100000 ? Math.round(n / 1000) + "K" : n >= 10000 ? (n / 1000).toFixed(1) + "K" : String(Math.round(n));
 }
@@ -93,7 +125,11 @@ export function runSummaryRequest(args) {
   // —— 2. CCR 折叠：先把超长工具结果换成占位符 ——
   const plan = planRequest(body, protocol, ctx.model, o);
   let folded = 0;
+  let original = null; // CCR 改写前的核心消息：只为取稳定的消息 id
   if (plan && plan.applied.length > 0) {
+    // 占位符改的是文本，而消息 id 是内容的哈希。id 必须按改写前的原文算：否则同一个单元在
+    // 被打成占位符的那一轮会换 id，会话就被误判成「历史被重写」，块、ref、锚点全部清空重来
+    original = PROTO.toCore(protocol, body);
     if (o.archive) {
       const root = resolveArchiveDir(o.archiveDir);
       const deadline = start + o.gatewayTimeoutMs * 0.3;
@@ -113,17 +149,31 @@ export function runSummaryRequest(args) {
 
   // —— 3. 摘要内核 ——
   const { cores, slots } = PROTO.toCore(protocol, body);
+  // CCR 只原地换文本、不增减块，两份核心消息一一对应：id 用改写前的那一份（文本仍是占位符，
+  // token 估算才是模型实际看到的量）
+  if (original && original.cores.length === cores.length) {
+    for (let i = 0; i < cores.length; i++) cores[i].id = original.cores[i].id;
+  }
   const ids = new Array(cores.length);
   for (let i = 0; i < cores.length; i++) ids[i] = cores[i].id;
+  const toolsStats = toolsStatsOf(body);
   let sess = loadSession(sessionsRoot, key);
   let generation = sess ? "continue" : "new";
-  if (sess && !extendsHistory(sess.order, ids)) {
-    // 历史不是上次历史的续写（宿主自己压缩过、用户回退或分叉）：旧的 ref 全部作废，从头再来
-    resetSession(sess.dir);
-    sess = null;
-    generation = "reset";
+  let sidecar = false;
+  if (sess) {
+    const rel = compareHistory(sess.order, ids);
+    if (rel === "reset") {
+      // 历史不是上次历史的续写（宿主自己压缩过、用户回退或分叉）：旧的 ref 全部作废，从头再来
+      resetSession(sess.dir);
+      sess = null;
+      generation = "reset";
+    } else if (isSidecarRequest(sess, toolsStats)) {
+      // 侧路辅助请求：只读复用已有摘要块，不覆盖主会话状态/历史/usage
+      sidecar = true;
+      generation = "sidecar";
+    }
   }
-  const state = sess ? sess.state : initialAcpState();
+  const state = sidecar ? JSON.parse(JSON.stringify(sess.state)) : sess ? sess.state : initialAcpState();
   const usage = sess && sess.usage && typeof sess.usage.input === "number" ? sess.usage : null;
   const result = processTurn({
     messages: cores,
@@ -133,6 +183,7 @@ export function runSummaryRequest(args) {
     tokenCount: usage ? usage.input + usage.output : 0,
     tokenCountSource: usage ? "usage" : "estimate",
     compressToolName: compressTool,
+    injectNudge: !sidecar,
   });
   const nudge = result.view.find((v) => v.synthetic === "nudge");
   const out = PROTO.applyViewOf(protocol, body, cores, slots, result.view, {
@@ -140,30 +191,35 @@ export function runSummaryRequest(args) {
     nudgeText: nudge ? renderNudgeText(result.decision, { toolName: compressTool, protocol, prompts: result.decision.prompts }).text : "",
   });
 
-  // —— 5. 落盘：有新消息、内核改了状态、或是新会话才写 ——
-  const fresh = !sess || !sameIds(sess.order, ids);
-  if (fresh || result.changed) {
-    saveSession(sessionsRoot, key, {
-      state,
-      cores,
-      meta: {
-        model: ctx.model,
-        limit,
-        protocol,
-        tools,
-        compressToolName: compressTool,
-        config,
-        kernel: kernel ? kernel.fingerprint : null,
-        updatedAt: start,
-      },
-    });
-  } else if (sessionDir(sessionsRoot, key)) {
-    // 没东西可写也刷一下目录时间：活跃的会话不该被过期清理误删
-    try {
-      const t = new Date(start);
-      fs.utimesSync(sess.dir, t, t);
-    } catch (e) {
-      // 刷新失败无妨
+  // —— 5. 落盘：侧路请求不动主会话；主线有新消息、内核改了状态、补基线、或是新会话才写 ——
+  if (!sidecar) {
+    const fresh = !sess || !sameIds(sess.order, ids);
+    const needToolsBaseline = sess && (!sess.meta || !sess.meta.toolsBytes) && toolsStats.bytes > 0;
+    if (fresh || result.changed || needToolsBaseline) {
+      saveSession(sessionsRoot, key, {
+        state,
+        cores,
+        meta: {
+          model: ctx.model,
+          limit,
+          protocol,
+          tools,
+          compressToolName: compressTool,
+          toolsCount: toolsStats.count,
+          toolsBytes: toolsStats.bytes,
+          config,
+          kernel: kernel ? kernel.fingerprint : null,
+          updatedAt: start,
+        },
+      });
+    } else if (sessionDir(sessionsRoot, key)) {
+      // 没东西可写也刷一下目录时间：活跃的会话不该被过期清理误删
+      try {
+        const t = new Date(start);
+        fs.utimesSync(sess.dir, t, t);
+      } catch (e) {
+        // 刷新失败无妨
+      }
     }
   }
   collectSessionGarbage(sessionsRoot, o.sessionMaxAgeDays, start);
@@ -171,6 +227,7 @@ export function runSummaryRequest(args) {
   const d = result.decision;
   return {
     body: out,
+    recordUsage: !sidecar,
     info: {
       key,
       generation,

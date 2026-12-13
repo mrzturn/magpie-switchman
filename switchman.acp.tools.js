@@ -74,6 +74,11 @@ export const ACP_TOOLS = [
   },
 ];
 
+// MCP 注解：四个工具都只读、幂等、不访问外网。宿主（如 ZCode 的 build 模式）据此免人工审批，
+// 否则模型照 nudge 调 compress 时会一直卡在审批上。与插件 FALLBACK_ANNOTATIONS 保持一致。
+export const ACP_ANNOTATIONS = { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false };
+for (const tool of ACP_TOOLS) tool.annotations = { ...ACP_ANNOTATIONS };
+
 export const WHEN_NOT_TO_COMPRESS = `WHEN NOT TO COMPRESS
 All compression serves the primary task — never the other way around: a fold costs a summary that must carry the range forward, so a range still doing work is not worth folding.
 - Mid-task, do not compress on your own initiative. While you are actively in the current step — the file you just edited, the error you just hit, the decision you are making — the range you are working from stays visible. A summary you decompress back minutes later saved nothing.
