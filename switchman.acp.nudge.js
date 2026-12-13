@@ -307,11 +307,13 @@ export function renderNudgeText(decision, options) {
   const breakdownStr = formatBreakdown(decision.breakdown);
   const rangesStr = formatRanges(decision.compressibleRanges || [], decision.protectedRanges || []);
   const blockMapStr = formatBlockMap(decision.activeBlocks || []);
+  // 与 bili 一致：这条附注只对 Anthropic 形态的协议附带（见 ANTHROPIC_LANE_NOTE 的说明），其它协议不附带
   const laneNote = opts.protocol === "anthropic" ? say(ANTHROPIC_LANE_NOTE) : null;
   const isEmergency = !!(decision.breakdown && (decision.breakdown.emergencyOverride || decision.breakdown.overLimit));
   const philosophy = prompts.compressPhilosophy;
   const head = "This is an efficiency nudge to compress early and keep context lean — not an overflow warning. A separate, stronger alert will appear if the context is actually full.\n\n" + philosophy;
 
+  const rules = say(prompts.howToCompressRules);
   if (decision.tier !== null && decision.tier >= 2) {
     const isT2 = decision.tier === 2;
     const targets = decision.tiers ? decision.tiers[decision.tier].targetBlocks : [];
@@ -334,7 +336,7 @@ export function renderNudgeText(decision, options) {
         blockList,
         `${toolName}({ content: "${startId}–${endId} optional topic\\nsummary markdown..." })`,
         "",
-        prompts.howToCompressRules,
+        rules,
         "",
         isT2 ? prompts.tier2DistillRules : prompts.tier3CondenseRules,
         "",
@@ -352,7 +354,7 @@ export function renderNudgeText(decision, options) {
         "",
         breakdownStr,
         "",
-        prompts.howToCompressRules,
+        rules,
         "",
         "Only use IDs from visible messages above. Compress older work first.",
         "",
@@ -375,7 +377,7 @@ export function renderNudgeText(decision, options) {
       "",
       breakdownStr,
       "",
-      prompts.howToCompressRules,
+      rules,
       "",
       rangesStr,
       blockMapStr ? "" : null,

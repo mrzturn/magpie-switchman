@@ -9,6 +9,7 @@
 // 重建：视图里相邻、且属于同一条原始消息的块重新组成一条消息（保留原消息对象的其它字段，
 // 包括客户端打的 cache_control）；没动过的消息原样保留。摘要与 nudge 是合成的 user 内容，
 // 并入相邻的 user 消息（拼装流程与其余协议共用，见 switchman.acp.wire.js）。
+// 角色必须交替（同 bili 的 coreToAnthropic：同侧的核心消息并成一条）。
 
 import { hash64 } from "./switchman.hash.js";
 import { assemble, textOf } from "./switchman.acp.wire.js";
@@ -115,6 +116,7 @@ export function applyView(body, cores, slots, view, extra) {
   const blocksOf = (m) => (typeof m.content === "string" ? [{ type: "text", text: m.content }] : m.content);
   const out = assemble(body, cores, slots, view, extra, {
     role: (m) => (m.role === "assistant" ? "assistant" : "user"),
+    strict: true, // Anthropic 要求角色交替
     cloneBody: (b) => structuredClone(b),
     messagesOf: (o) => o.messages,
     commit: (o, list) => {
@@ -129,8 +131,15 @@ export function applyView(body, cores, slots, view, extra) {
       const blk = m.content[slot.block];
       if (!blk) return;
       if (blk.type === "text") blk.text = textOf(item);
-      else if (blk.type === "tool_result") blk.content = textOf(item);
-      else if (blk.type === "tool_use" && item.inputOverride) blk.input = item.inputOverride;
+      else if (blk.type === "tool_result") {
+        if (Array.isArray(blk.content)) {
+          // 结果是文本块数组：标签写进第一个文本块，块结构（含 cache_control）原样保留；没加标签就不必动
+          if (!item.tag) return;
+          const first = blk.content.find((x) => x && x.type === "text");
+          if (first) first.text = item.tag + first.text;
+          else blk.content = textOf(item);
+        } else blk.content = textOf(item);
+      } else if (blk.type === "tool_use" && item.inputOverride) blk.input = item.inputOverride;
     },
     keepMessage: (m, keptList) => {
       // content 是字符串：没被加标签就原样返回（请求体逐字节稳定）
@@ -141,7 +150,13 @@ export function applyView(body, cores, slots, view, extra) {
       return Object.assign({}, m, { content: blocks });
     },
     mergeUser: (prev, msg) => {
-      prev.content = blocksOf(prev).concat(blocksOf(msg));
+      const a = blocksOf(prev);
+      const b = blocksOf(msg);
+      // 新模型要求 user 消息里的 tool_result 块排在其它块之前。并进来的若是纯文本（摘要 / nudge），
+      // 而后面这条 user 消息带着工具结果，就让文本排在结果之后
+      const results = b.filter((x) => x.type === "tool_result");
+      const rest = b.filter((x) => x.type !== "tool_result");
+      prev.content = results.length > 0 && a.every((x) => x.type === "text") ? results.concat(a, rest) : a.concat(b);
     },
     synthesized: (text) => ({ role: "user", content: [{ type: "text", text }] }),
     filler: () => ({ role: "user", content: [{ type: "text", text: "[…]" }] }),

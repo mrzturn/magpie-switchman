@@ -177,7 +177,8 @@ function buildView(messages, state, config, metaToolNames, protection) {
       closeRun();
       for (const b of blocksHere) {
         const text = renderSummaryText(b);
-        view.push({ id: "summary_" + b.blockId, role: "user", contentType: "text", text, synthetic: "summary", blockId: b.blockId });
+        // at：摘要画在第 i 条消息的位置上，写回线协议时据此决定它落在哪些消息之间
+        view.push({ id: "summary_" + b.blockId, role: "user", contentType: "text", text, synthetic: "summary", blockId: b.blockId, at: i });
         breakdown.summaries += countSummaryTokens(text);
       }
     }

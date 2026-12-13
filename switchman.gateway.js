@@ -188,7 +188,7 @@ export function runSummaryRequest(args) {
       nudge: nudge ? d.tier : null,
       nudgeReason: d.reason,
       messages: cores.length,
-      viewMessages: out.messages.length,
+      viewMessages: PROTO.messageCountOf(protocol, out),
       ms: 0,
     },
   };

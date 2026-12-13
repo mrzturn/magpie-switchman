@@ -450,6 +450,9 @@ test("Anthropic 适配：视图未改动时写回的请求体与原请求体一�
 
 test("Anthropic 适配：折叠后的请求体结构合法，摘要、系统提示、nudge 都在", () => {
   const b = body(40, 1200);
+  // 上游的形态是严格交替的：去掉结尾那条紧挨着工具结果的用户消息。
+  // （原本就相邻的两条 user 写回时原样保留，那种形态另有用例，见 acp-protocols-assemble.test.js）
+  b.messages.pop();
   const { cores, slots } = anthropicToCore(b);
   let state = initialAcpState();
   const meta = new Set([COMPRESS_TOOL]);
@@ -470,7 +473,9 @@ test("Anthropic 适配：折叠后的请求体结构合法，摘要、系统提�
   assert.equal(out.system[0].text, "sys");
   assert.ok(out.messages.some((m) => blocksOf(m).some((c) => c.type === "text" && c.text.includes(SUMMARY_HEADER))));
   assert.ok(out.messages.length < b.messages.length, "被盖住的消息不再发送");
-  assert.ok(out.messages.some((m) => blocksOf(m).some((c) => c.type === "text" && c.text.startsWith('<acp tokens="'))), "可见消息带标签");
+  // 标签加在可见的正文与工具结果上
+  const tagged = (c) => (c.type === "text" ? c.text : c.type === "tool_result" && typeof c.content === "string" ? c.content : "");
+  assert.ok(out.messages.some((m) => blocksOf(m).some((c) => tagged(c).startsWith('<acp tokens="'))), "可见消息带标签");
 });
 
 test("Anthropic 适配：旧的 compress 调用在视图里换成短指针，最新一次成功的原样保留", () => {

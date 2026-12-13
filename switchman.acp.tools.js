@@ -108,5 +108,6 @@ You have four context-management tools:
 - ${n("search_context")} — Search stored compressed-block summaries and folded-away originals by keyword — NOT your currently visible messages. Use BEFORE decompressing to find the right block. Example: ${n("search_context")}({ query: "auth token refresh" }).
 - ${n("acp_status")} — Context status with compressible ranges. No args = overview + ranges. Use to find what to compress next.
 Message refs belong to this conversation: mNNNNN ids are assigned in order and never change. If a ref is ever unknown, call ${n("acp_status")} for current refs before compressing.`;
-  return [COMPRESS_PHILOSOPHY, HOW_TO_COMPRESS_RULES, WHEN_NOT_TO_COMPRESS, ACP_TAGS, tools, SUMMARIES_IN_CONTEXT].join("\n\n");
+  const howTo = HOW_TO_COMPRESS_RULES.replace(/`compress`/g, "`" + n("compress") + "`");
+  return [COMPRESS_PHILOSOPHY, howTo, WHEN_NOT_TO_COMPRESS, ACP_TAGS, tools, SUMMARIES_IN_CONTEXT].join("\n\n");
 }

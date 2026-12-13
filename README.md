@@ -248,7 +248,7 @@ Switchman 的折叠策略直接取自 bili 的 acp-kernel（`kernel/src`）：
 - `usage` 对照行依赖回复事件里的 usage，目前只在 Anthropic 与 Responses 协议的流式回复上输出。
 - 钩子归档是尽力而为：磁盘写满、目录不可写时请求照常折叠，但相应的桩取不回原文（桩里仍保留首尾预览）。magpie 日志里会有钩子的错误。没归档到的单元下次请求会再试。
 - magpie 的热加载只看入口文件（`switchman.middleware.js`）的修改时间。改了其它源码后要 `magpie plugin off` 再 `on`（或 touch 入口文件）才会生效。
-- 摘要压缩目前只接了 Anthropic 协议，并且需要客户端装有注册 `compress` 工具的插件（现成的是 ZCode 插件）。其它 Agent 想用，需要按同样的工具名与约定自行注册。
+- 摘要压缩支持全部四种协议（Anthropic、Chat Completions、Responses、Gemini），但需要客户端装有注册 `compress` 工具的插件（现成的是 ZCode 插件）。其它 Agent 想用，需要按同样的工具名与约定自行注册。
 - 会话 id 取自 magpie 的 `ctx.session`（退一步用 `metadata.user_id` 里的 `session_id`）。两者都没有的请求不走摘要模式。
 - 摘要的质量取决于模型：它可能在该折的时候不折，也可能写出偏薄的摘要。规则文本在尽力约束，回执与 `acp_status` 让它看得到结果，但内核没法替它判断"这段是否真的用完了"。
 
@@ -261,7 +261,7 @@ Switchman 的折叠策略直接取自 bili 的 acp-kernel（`kernel/src`）：
 ## 开发
 
 ```sh
-npm test          # Node 18+，无依赖，148 个用例
+npm test          # Node 18+，无依赖，197 个用例
 ```
 
 | 文件 | 职责 |
@@ -280,7 +280,7 @@ npm test          # Node 18+，无依赖，148 个用例
 | `switchman.gateway.js` | 摘要压缩的每请求处理：认工具 → CCR → 内核 → 写回 → 落盘 |
 | `switchman.session.js` | 会话存储：状态、消息库、usage、过期清理（只在 Bun 侧使用） |
 | `switchman.kernel-publish.js` | 把内核发布到共享目录，供客户端插件加载（只在 Bun 侧使用） |
-| `switchman.acp.*.js` | 摘要内核（纯函数，17 个模块）：`config` 默认值 · `state` 状态形状 · `refs` 消息编号 · `atoms` 原子 · `message` 公共小件 · `protect` 软保护区 · `recommend` 可压缩区间 · `nudge` 触发决策与文案 · `rules` 规则文本 · `parse` 参数解析 · `apply` 应用折叠与分层 · `view` 每请求视图 · `tools` 工具定义与系统提示 · `report` 状态与检索 · `anthropic` 线协议适配 · `index` 公开入口 |
+| `switchman.acp.*.js` | 摘要内核（纯函数，21 个模块）：`config` 默认值 · `state` 状态形状 · `refs` 消息编号 · `atoms` 原子 · `message` 公共小件 · `protect` 软保护区 · `recommend` 可压缩区间 · `nudge` 触发决策与文案 · `rules` 规则文本 · `parse` 参数解析 · `apply` 应用折叠与分层 · `view` 每请求视图 · `tools` 工具定义与系统提示 · `report` 状态与检索 · `wire` 线协议拼装骨架 · `anthropic` / `chat` / `responses` / `google` 四协议适配 · `protocols` 协议分派 · `index` 公开入口 |
 
 中间件与钩子必须是同一套判定：任何影响"折哪些"的改动都只应落在 `switchman.plan.js` / `switchman.kernel.js` 里，两边自动一致。`test/archive.test.js` 里有钩子与中间件计划一致性的用例。
 

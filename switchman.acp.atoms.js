@@ -33,11 +33,14 @@ export function computeAtomIds(messages) {
   for (let i = 0; i < n; i++) {
     const m = messages[i];
     if (!m) continue;
-    // 工具调用与其结果成对（按 toolCallId 精确配对，不看距离）
-    if (m.contentType === "tool-call" && m.toolCallId) callIndex.set(m.toolCallId, i);
-    else if (m.contentType === "tool-result" && m.toolCallId) {
+    // 工具调用与其结果成对（按 toolCallId 精确配对，不看距离）：四个协议里调用都排在结果前面，
+    // 所以同一个 id 第一次出现的是调用，之后出现的都是它的结果。
+    // 不透明的结果（Anthropic 带图片的 tool_result、Responses 带图的 output、Gemini 带签名的 functionCall）
+    // 也带着 toolCallId——它们同样要和调用绑在一起，否则调用可能被单独折掉，留下一个没有结果的调用。
+    if (m.toolCallId) {
       const c = callIndex.get(m.toolCallId);
-      if (c !== undefined) union(c, i);
+      if (c === undefined) callIndex.set(m.toolCallId, i);
+      else union(c, i);
     }
     // 相邻且同角色的消息属于同一条线协议消息（或同一轮的连续输出）：正文、系统提醒、推理块与调用
     if (i > 0) {

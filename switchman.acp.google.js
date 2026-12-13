@@ -8,16 +8,38 @@
 // Gemini 3 会校验它发出的 thoughtSignature：带签名的 part 改动一个字节都会被拒，所以一律当作不可折。
 // 兼容 camelCase（functionCall）与 snake_case（function_call）两种字段写法。
 // 槽位 { msg, part }：part 是 parts 的下标。
+//
+// 重建（同 bili 的 coreToGoogle）：Gemini 拒绝不交替的角色，所以同侧的 content 并成一条。
+// user 侧并进来的纯文本（摘要 / nudge）排在 functionResponse 之前（bili #3159：Vertex 拒绝
+// 「纯文本排在 functionResponse 之后」）；目标是 Claude 家族模型时不重排（bili #5390：
+// Anthropic-behind-Google 的后端反过来要求工具结果在前）。
 
 import { assemble, makeIdFactory, textOf } from "./switchman.acp.wire.js";
+
+const isThought = (part) => part.thought === true || part.thought === "true";
+const callOf = (part) => (part.functionCall !== undefined ? part.functionCall : part.function_call);
+const responseOf = (part) => (part.functionResponse !== undefined ? part.functionResponse : part.function_response);
+/** 目标模型是不是 Claude 家族（名字里带 claude） */
+const isClaudeTarget = (body) => typeof body.model === "string" && /claude/i.test(body.model);
 
 /** functionResponse.response 里的文本：有字符串字段就按字段顺序拼起来，纯结构化结果整体序列化 */
 function responseText(resp) {
   if (typeof resp === "string") return resp;
-  if (!resp || typeof resp !== "object" || Array.isArray(resp)) return "";
+  if (!resp || typeof resp !== "object") return resp === undefined || resp === null ? "" : String(resp);
+  if (Array.isArray(resp)) return JSON.stringify(resp);
   const keys = Object.keys(resp).filter((k) => typeof resp[k] === "string");
   if (keys.length === 0) return JSON.stringify(resp);
   return keys.map((k) => resp[k]).join("\n\n");
+}
+
+/** 给工具结果加上标签：只改第一个文本字段（标签写在该字段原文的前面），其余字段（error 等）原样保留 */
+function tagResponse(resp, tag) {
+  if (tag === "") return resp; // 没加标签：一个字节都不动
+  if (typeof resp === "string") return tag + resp;
+  if (!resp || typeof resp !== "object" || Array.isArray(resp)) return { output: tag + responseText(resp) };
+  const keys = Object.keys(resp).filter((k) => typeof resp[k] === "string");
+  if (keys.length === 0) return { output: tag + responseText(resp) };
+  return Object.assign({}, resp, { [keys[0]]: tag + resp[keys[0]] });
 }
 
 export function googleToCore(body) {
@@ -27,7 +49,7 @@ export function googleToCore(body) {
   const byName = new Map();
   for (const c of contents) {
     for (const part of Array.isArray(c && c.parts) ? c.parts : []) {
-      const fc = part && (part.functionCall !== undefined ? part.functionCall : part.function_call);
+      const fc = part && callOf(part);
       if (!fc || typeof fc !== "object") continue;
       const call = { name: typeof fc.name === "string" ? fc.name : "", args: fc.args };
       if (typeof fc.id === "string") byId.set(fc.id, call);
@@ -50,20 +72,24 @@ export function googleToCore(body) {
       if (!part || typeof part !== "object") {
         continue;
       }
+      // 带签名的 part 一律不透明。签名也可能落在 functionCall 上：记下它的 id 与名字，
+      // 原子才能把它和 functionResponse 绑在一起（配对规则见 switchman.acp.atoms.js）
       const signed = part.thoughtSignature !== undefined || part.thought_signature !== undefined;
+      const fc0 = signed ? callOf(part) : undefined;
       if (signed) {
-        add({ id: id("signed|" + JSON.stringify(part)), role, contentType: "opaque", text: "", opaque: "thoughtSignature" }, mi, pi);
+        const call = fc0 && typeof fc0 === "object" ? { toolCallId: typeof fc0.id === "string" ? fc0.id : "name:" + (typeof fc0.name === "string" ? fc0.name : ""), toolName: typeof fc0.name === "string" ? fc0.name : "" } : {};
+        add({ id: id("signed|" + JSON.stringify(part)), role, contentType: "opaque", text: "", opaque: "thoughtSignature", ...call }, mi, pi);
         continue;
       }
       if (typeof part.text === "string") {
-        if (part.thought === true || part.thought === "true") {
+        if (isThought(part)) {
           add({ id: id("assistant|reasoning|" + part.text), role: "assistant", contentType: "reasoning", text: part.text }, mi, pi);
         } else {
           add({ id: id(role + "|text|" + part.text), role, contentType: "text", text: part.text }, mi, pi);
         }
         continue;
       }
-      const fc = part.functionCall !== undefined ? part.functionCall : part.function_call;
+      const fc = callOf(part);
       if (fc && typeof fc === "object") {
         const name = typeof fc.name === "string" ? fc.name : "";
         add(
@@ -81,7 +107,7 @@ export function googleToCore(body) {
         );
         continue;
       }
-      const fr = part.functionResponse !== undefined ? part.functionResponse : part.function_response;
+      const fr = responseOf(part);
       if (fr && typeof fr === "object") {
         const name = typeof fr.name === "string" ? fr.name : "";
         const call = (typeof fr.id === "string" ? byId.get(fr.id) : undefined) || byName.get(name);
@@ -106,8 +132,10 @@ export function googleToolNames(body) {
 }
 
 export function googleApplyView(body, cores, slots, view, extra) {
+  const keepOrder = isClaudeTarget(body);
   const out = assemble(body, cores, slots, view, extra, {
     role: (c) => (c.role === "model" ? "assistant" : "user"),
+    strict: true, // Gemini 拒绝不交替的角色
     cloneBody: (b) => structuredClone(b),
     messagesOf: (o) => o.contents,
     commit: (o, list) => {
@@ -117,24 +145,26 @@ export function googleApplyView(body, cores, slots, view, extra) {
       const part = Array.isArray(c.parts) ? c.parts[slot.part] : undefined;
       if (!part || typeof part !== "object") return;
       if (item.inputOverride) {
-        const fc = part.functionCall !== undefined ? part.functionCall : part.function_call;
+        const fc = callOf(part);
         if (fc && typeof fc === "object") fc.args = item.inputOverride;
         return;
       }
       if (typeof part.text === "string") part.text = textOf(item);
       else {
-        const fr = part.functionResponse !== undefined ? part.functionResponse : part.function_response;
-        if (fr && typeof fr === "object") fr.response = replaceResponse(fr.response, textOf(item));
+        const fr = responseOf(part);
+        if (fr && typeof fr === "object") fr.response = tagResponse(fr.response, item.tag || "");
       }
     },
     keepMessage: (c, keptList) => {
-      // 留下视图里还在的 part；不透明 part（签名、thought、媒体）原样保留
+      // 每个 part 都对应一条核心消息：留下视图里还在的 part。
+      // 被折掉的 functionCall 不能留——它的 functionResponse 也一起折了，留下就是一个没有结果的调用（上游会拒）
       const parts = Array.isArray(c.parts) ? c.parts : [];
       const keep = new Set(keptList.map((k) => k.slot.part));
-      return Object.assign({}, c, { parts: parts.filter((p, i) => keep.has(i) || isOpaquePart(p)) });
+      return Object.assign({}, c, { parts: parts.filter((p, i) => keep.has(i)) });
     },
     mergeUser: (prev, msg) => {
-      prev.parts = (Array.isArray(prev.parts) ? prev.parts : []).concat(msg.parts);
+      const parts = (Array.isArray(prev.parts) ? prev.parts : []).concat(msg.parts);
+      prev.parts = keepOrder ? parts : textFirst(parts);
     },
     synthesized: (text) => ({ role: "user", parts: [{ text }] }),
     filler: () => ({ role: "user", parts: [{ text: "[…]" }] }),
@@ -152,26 +182,19 @@ export function googleApplyView(body, cores, slots, view, extra) {
   return out;
 }
 
-/** 不透明 part：带签名、thought、媒体，或既不是文本也不是函数调用/响应 */
-function isOpaquePart(p) {
-  if (!p || typeof p !== "object") return false;
-  if (p.thoughtSignature !== undefined || p.thought_signature !== undefined || p.thought === true) return true;
-  if (typeof p.text === "string") return false;
-  if (p.functionCall !== undefined || p.function_call !== undefined) return true; // 调用本身不折叠，原样保留
-  if (p.functionResponse !== undefined || p.function_response !== undefined) return false;
-  return true;
-}
-
-/** 把 functionResponse.response 换成带标签的新文本，尽量保留原有的字段名 */
-function replaceResponse(resp, text) {
-  if (typeof resp === "string") return text;
-  if (!resp || typeof resp !== "object" || Array.isArray(resp)) return { output: text };
-  const keys = Object.keys(resp).filter((k) => typeof resp[k] === "string");
-  if (keys.length === 0) return { output: text };
-  const out = Object.assign({}, resp);
-  out[keys[0]] = text;
-  for (let i = 1; i < keys.length; i++) out[keys[i]] = "";
-  return out;
+/**
+ * bili #3159：user content 里若有纯文本排在 functionResponse 之后，把「可移动的纯文本」稳定地
+ * 提到所有非文本 part 之前；已经是安全的形状就原样返回（保持逐字节稳定）。
+ * 带签名的文本、thought、媒体、函数调用与响应之间的相对顺序不变——不丢、不改名、不改写。
+ */
+function textFirst(parts) {
+  const first = parts.findIndex((p) => p && responseOf(p) !== undefined);
+  if (first < 0) return parts;
+  const movable = (p) => !!p && typeof p.text === "string" && !isThought(p) && p.thoughtSignature === undefined && p.thought_signature === undefined;
+  for (let i = first; i < parts.length; i++) {
+    if (movable(parts[i])) return parts.filter(movable).concat(parts.filter((p) => !movable(p)));
+  }
+  return parts;
 }
 
 /** Gemini 的 usage：promptTokenCount 已含缓存命中；candidatesTokenCount 是输出 */

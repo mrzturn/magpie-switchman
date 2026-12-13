@@ -5,7 +5,7 @@
 //   带 call_id + arguments / input     工具调用
 //   带 call_id + output                工具结果（字符串或零件数组）
 //   其它（reasoning、服务端工具条目）  不透明，只计 token
-// 槽位 { msg, part }：part ≥ 0 是 content / output 零件的下标；-1 是工具调用；-3 是整个条目的文本。
+// 槽位 { msg, part }：part ≥ 0 是 content / output 零件的下标；-1 是工具调用；-3 是整个条目的文本；-4 是不透明条目。
 
 import { assemble, makeIdFactory, parseCallArgs, textOf } from "./switchman.acp.wire.js";
 
@@ -106,71 +106,68 @@ export function responsesToolNames(body) {
   return names;
 }
 
+/** 条目的归一化角色（与 toCore 的分类一一对应）：工具调用、推理是 assistant 侧；工具结果自成一类，从不合并 */
+function entryRole(it) {
+  if (!it || typeof it !== "object") return "user"; // input 里直接放的一段文本
+  if (it.type === "message") return itemRole(it);
+  if (typeof it.call_id !== "string" || it.call_id === "") return "assistant"; // reasoning 等不透明条目
+  return isCall(it) ? "assistant" : "tool";
+}
+
+/** 会成为正文 / 工具结果核心的零件（没留在视图里的这种零件就是被折掉的，要剔除）：
+ *  带字符串 text 的对象，以及数组里直接放的字符串 */
+const isTextPart = (b) => typeof b === "string" || (!!b && typeof b === "object" && typeof b.text === "string");
+
 export function responsesApplyView(body, cores, slots, view, extra) {
   const out = assemble(body, cores, slots, view, extra, {
-    role: (it) => (it && it.type === "message" ? itemRole(it) : "user"),
+    role: entryRole,
+    // input 是平坦条目列表，不要求角色交替（同 bili 的 coreToResponses）：function_call / function_call_output
+    // 各是独立条目，可以连续；合成内容只在前面正好是 user message 时才并入，否则另起一条 message
+    strict: false,
     cloneBody: (b) => structuredClone(b),
     messagesOf: (o) => o.input,
     commit: (o, list) => {
       o.input = list;
     },
     applyItem: (it, slot, item) => {
-      if (slot.part === -1) {
-        // 工具调用：参数换成指针，保持原来的参数写法
-        if (!item.inputOverride) return;
-        if (typeof it.arguments === "string") it.arguments = JSON.stringify(item.inputOverride);
-        else if (typeof it.input === "string") it.input = JSON.stringify(item.inputOverride);
-        else it.arguments = item.inputOverride;
-        return;
-      }
-      if (slot.part < 0) return;
-      if (it.type === "message") {
-        const b = Array.isArray(it.content) ? it.content[slot.part] : undefined;
-        if (b && typeof b.text === "string") b.text = textOf(item);
-        return;
-      }
-      const b = partsOf(it.output)[slot.part];
-      if (b && typeof b === "object" && typeof b.text === "string") b.text = textOf(item);
+      // 只有工具调用会在零件层面改写：参数换成指针，保持原来的参数写法。文本由 keepMessage 统一写回
+      if (slot.part !== -1 || !item.inputOverride) return;
+      if (typeof it.arguments === "string") it.arguments = JSON.stringify(item.inputOverride);
+      else if (typeof it.input === "string") it.input = JSON.stringify(item.inputOverride);
+      else it.arguments = item.inputOverride;
     },
     keepMessage: (it, keptList) => {
-      // 整条目的文本（字符串 content / input 里的一段字符串）：没被改写就原样返回
-      if (keptList.every((k) => k.slot.part === -3)) {
-        return keptList.length === 1 && !keptList[0].item.tag && keptList[0].item.text === keptList[0].item.text && sameWhole(it, keptList[0].item) ? it : wholeItem(it, textOf(keptList[0].item));
-      }
-      // 零件数组：留下视图里还在的零件，其余不透明零件原样保留
+      // 整条目就是一段文本（字符串 content，或 input 里直接放的字符串）
+      const whole = keptList.find((k) => k.slot.part === -3);
+      if (whole) return whole.item.tag ? wholeItem(it, textOf(whole.item)) : it;
+      // 工具调用、不透明条目（reasoning 等）：没有可改写的零件，原样返回
+      if (keptList.every((k) => k.slot.part < 0)) return it;
+      // 零件数组：视图里还在的零件带上标签；被折掉的文本零件剔除；其余不透明零件原样保留
       const isMessage = it.type === "message";
       const parts = isMessage ? (Array.isArray(it.content) ? it.content : []) : partsOf(it.output);
-      const keep = new Set(keptList.map((k) => k.slot.part));
-      const content = parts.filter((b, i) => keep.has(i) || !(b && typeof b === "object" && (TEXT_TYPES.has(b.type) || typeof b.text === "string")));
+      const byPart = new Map(keptList.map((k) => [k.slot.part, k.item]));
+      const content = [];
+      for (let i = 0; i < parts.length; i++) {
+        const b = parts[i];
+        const item = byPart.get(i);
+        if (!item) {
+          if (!isTextPart(b)) content.push(b);
+        } else if (item.contentType === "opaque") content.push(b);
+        // 零件数组里直接放的字符串（输出数组的简写）：写成完整的文本零件
+        else content.push(b ? Object.assign({}, b, { text: textOf(item) }) : { type: "output_text", text: textOf(item) });
+      }
       return Object.assign({}, it, isMessage ? { content } : { output: typeof it.output === "string" ? content.map((b) => b.text).join("\n") : content });
     },
     mergeUser: (prev, msg) => {
-      const toParts = (m) => (typeof m.content === "string" ? [{ type: "input_text", text: m.content }] : Array.isArray(m.content) ? m.content : []);
-      // 前一条不是 message 条目（比如工具结果）时，把摘要并进一条新的 message 条目
-      if (prev.type !== "message") {
-        prev.type = "message";
-        prev.role = "user";
-        delete prev.output;
-        delete prev.call_id;
-        prev.content = toParts(msg);
-        return;
-      }
-      const a = toParts(prev);
-      prev.content = a.concat(toParts(msg));
-      if (prev.role !== "user" && prev.role !== "system" && prev.role !== "developer") prev.role = "user";
+      const a = typeof prev.content === "string" ? [{ type: "input_text", text: prev.content }] : Array.isArray(prev.content) ? prev.content : [];
+      prev.content = a.concat(msg.content);
     },
     synthesized: (text) => ({ type: "message", role: "user", content: [{ type: "input_text", text }] }),
-    filler: () => ({ type: "message", role: "user", content: [{ type: "input_text", text: "[…]" }] }),
   });
   if (typeof (extra && extra.systemText) === "string" && extra.systemText !== "") {
     out.instructions = typeof out.instructions === "string" && out.instructions !== "" ? out.instructions + "\n\n" + extra.systemText : extra.systemText;
   }
   return out;
-}
-
-function sameWhole(it, item) {
-  if (typeof it === "string") return it === item.text;
-  return typeof it.content === "string" && it.content === item.text;
 }
 
 /** 整条目的文本换成新文本，其余字段不动 */

@@ -14,10 +14,10 @@ import { responsesToCore, responsesApplyView, responsesToolNames, responsesUsage
 import { googleToCore, googleApplyView, googleToolNames, googleUsage } from "./switchman.acp.google.js";
 
 const ADAPTERS = {
-  anthropic: { toCore: anthropicToCore, applyView: anthropicApplyView, toolNames: (body) => (Array.isArray(body.tools) ? body.tools : []).map((t) => t && t.name), usage: usageOfResponse },
-  chat: { toCore: chatToCore, applyView: chatApplyView, toolNames: chatToolNames, usage: chatUsage },
-  responses: { toCore: responsesToCore, applyView: responsesApplyView, toolNames: responsesToolNames, usage: responsesUsage },
-  gemini: { toCore: googleToCore, applyView: googleApplyView, toolNames: googleToolNames, usage: googleUsage },
+  anthropic: { toCore: anthropicToCore, applyView: anthropicApplyView, toolNames: (body) => (Array.isArray(body.tools) ? body.tools : []).map((t) => t && t.name), usage: usageOfResponse, count: (b) => (Array.isArray(b.messages) ? b.messages.length : 0) },
+  chat: { toCore: chatToCore, applyView: chatApplyView, toolNames: chatToolNames, usage: chatUsage, count: (b) => (Array.isArray(b.messages) ? b.messages.length : 0) },
+  responses: { toCore: responsesToCore, applyView: responsesApplyView, toolNames: responsesToolNames, usage: responsesUsage, count: (b) => (Array.isArray(b.input) ? b.input.length : 0) },
+  gemini: { toCore: googleToCore, applyView: googleApplyView, toolNames: googleToolNames, usage: googleUsage, count: (b) => (Array.isArray(b.contents) ? b.contents.length : 0) },
 };
 
 export const SUMMARY_PROTOCOLS = Object.keys(ADAPTERS);
@@ -49,4 +49,10 @@ export function usageOf(protocol, resp) {
   } catch (e) {
     return null;
   }
+}
+
+/** 改写后请求体里的消息 / 条目数量（日志统计用） */
+export function messageCountOf(protocol, body) {
+  const a = ADAPTERS[protocol];
+  return a && body && typeof body === "object" ? a.count(body) : 0;
 }

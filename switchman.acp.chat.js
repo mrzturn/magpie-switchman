@@ -6,8 +6,12 @@
 //   messages[].tool_calls[k].function.arguments                  → 工具调用（参数解析成对象）
 //   messages[].reasoning_content                                 → 推理，只计 token
 //   image_url / input_audio / file 零件，system / developer 消息 → 不透明，从不折叠
+//   旧式 functions 调用（function_call 字段、role: "function"）→ 不产生核心消息，写回时原样放行
 // 槽位 { msg, part }：part ≥ 0 是 content 零件的下标；-1-k 是第 k 个工具调用；-2 是推理字段。
 // tool_calls 与 reasoning_content 不是可折叠的块：消息被盖住时整个不发送，留着时原样保留。
+//
+// 重建（同 bili 的 coreToOpenai）：role: "tool" 是独立的角色，每条工具结果各是一条消息，从不合并、
+// 从不被并入别的内容；合成的摘要 / nudge 只并进相邻的普通 user 消息，前一条是 tool 时另起一条 user。
 
 import { assemble, makeIdFactory, parseCallArgs, textOf } from "./switchman.acp.wire.js";
 
@@ -36,7 +40,10 @@ export function chatToCore(body) {
   for (let mi = 0; mi < messages.length; mi++) {
     const m = messages[mi];
     if (!m || typeof m !== "object") continue;
-    const role = roleOf(m);
+    // 旧式 functions 调用（function_call 字段、role: "function" 的结果）不产生核心消息，写回时原样放行：
+    // 它没有 id 可配对，折掉半边会留下一个没有结果的调用
+    if (m.role === "function" || (m.function_call !== undefined && !Array.isArray(m.tool_calls))) continue;
+    const role = m.role === "assistant" ? "assistant" : m.role === "system" || m.role === "developer" ? "system" : "user";
     const isTool = m.role === "tool";
     const parts = partsOf(m.content);
     for (let pi = 0; pi < parts.length; pi++) {
@@ -85,8 +92,12 @@ export function chatToCore(body) {
   return { cores, slots };
 }
 
+/** 归一化角色：工具结果（含旧式的 role: "function"）单独算一类，它绝不能成为合并的目标 */
 function roleOf(m) {
-  return m.role === "assistant" ? "assistant" : m.role === "system" || m.role === "developer" ? "system" : "user";
+  if (m.role === "assistant") return "assistant";
+  if (m.role === "system" || m.role === "developer") return "system";
+  if (m.role === "tool" || m.role === "function") return "tool";
+  return "user";
 }
 
 /** 声明的工具名：OpenAI 写法 tools[].function.name，旧式 functions[].name，以及直接给 name 的简化写法 */
@@ -103,6 +114,7 @@ export function chatToolNames(body) {
 export function chatApplyView(body, cores, slots, view, extra) {
   const out = assemble(body, cores, slots, view, extra, {
     role: roleOf,
+    strict: true, // 相邻的 user 并成一条、相邻的 assistant 隔开；tool 不参与合并
     cloneBody: (b) => structuredClone(b),
     messagesOf: (o) => o.messages,
     commit: (o, list) => {
@@ -121,12 +133,18 @@ export function chatApplyView(body, cores, slots, view, extra) {
     keepMessage: (m, keptList) => {
       // 字符串 content 只可能对应一个文本块：没被改写就原样返回（请求体逐字节稳定）
       if (typeof m.content === "string") {
-        return keptList.length === 1 && !keptList[0].item.tag && keptList[0].item.text === m.content ? m : Object.assign({}, m, { content: textOf(keptList[0].item) });
+        const it = keptList.find((k) => k.slot.part >= 0);
+        // 文本被折掉、消息却还要留着（给 tool_calls 当外壳）：留一条空内容的消息
+        if (!it) return Object.assign({}, m, { content: "" });
+        return !it.item.tag && it.item.text === m.content ? m : Object.assign({}, m, { content: textOf(it.item) });
       }
       // 零件数组：留下视图里还在的零件；不是内容零件的条目原样保留
       if (Array.isArray(m.content)) {
         const keep = new Set(keptList.map((k) => k.slot.part));
-        return Object.assign({}, m, { content: m.content.filter((b, i) => keep.has(i) || !(b && typeof b === "object" && PART_TYPES.has(b.type))) });
+        const content = m.content.filter((b, i) => keep.has(i) || !(b && typeof b === "object" && PART_TYPES.has(b.type)));
+        // 可折叠的文本全被折掉、又没有别的零件：别发空数组（上游会拒）
+        if (content.length === 0) return Object.assign({}, m, { content: Array.isArray(m.tool_calls) && m.tool_calls.length > 0 ? null : "" });
+        return Object.assign({}, m, { content });
       }
       // 既不是字符串也不是数组（工具调用消息常见的 content: null）：没有可折叠的块，原样返回
       return m;
@@ -135,16 +153,16 @@ export function chatApplyView(body, cores, slots, view, extra) {
       prev.content = partsOf(prev.content).concat(partsOf(msg.content));
     },
     synthesized: (text) => ({ role: "user", content: [{ type: "text", text }] }),
-    filler: () => ({ role: "user", content: [{ type: "text", text: "[…]" }] }),
+    filler: () => ({ role: "user", content: "[…]" }),
   });
   appendChatSystem(out, extra && extra.systemText);
   return out;
 }
 
-/** 静态说明追加到最后一条 system / developer 消息末尾；没有就在最前面新建一条 */
+/** 静态说明追加到第一条 system / developer 消息末尾（同 bili 的 injectOpenaiSystem）；没有就在最前面新建一条 */
 function appendChatSystem(out, text) {
   if (typeof text !== "string" || text === "") return;
-  for (let i = out.messages.length - 1; i >= 0; i--) {
+  for (let i = 0; i < out.messages.length; i++) {
     const m = out.messages[i];
     if (!m || (m.role !== "system" && m.role !== "developer")) continue;
     const copy = Object.assign({}, m);

@@ -88,7 +88,7 @@ test("不走摘要模式的请求返回 null，什么也不写", () => {
   assert.equal(send(b, ctxFor(undefined), o), null, "没有会话标识");
   assert.equal(send(b, ctx, resolveOptions({ summaries: false, sessionsDir: o.sessionsDir, kernelDir: o.kernelDir, archiveDir: o.archiveDir })), null, "被选项关掉");
   assert.equal(fs.existsSync(o.sessionsDir), false);
-  assert.equal(runSummaryRequest({ body: b, ctx, o, protocol: "chat", pluginDir: PLUGIN_DIR }), null, "目前只接了 anthropic 协议");
+  assert.equal(runSummaryRequest({ body: b, ctx, o, protocol: "other", pluginDir: PLUGIN_DIR }), null, "不支持的协议不走摘要模式（chat / responses / gemini 见 gateway-protocols.test.js）");
 });
 
 test("第一个请求：system 末尾追加说明、消息带上 ref 标签、会话数据落盘、内核已发布", () => {
