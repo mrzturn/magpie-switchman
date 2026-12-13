@@ -1,0 +1,55 @@
+{
+  "name": "magpie-switchman",
+  "version": "0.1.0",
+  "description": "Automatic, reversible context folding for the magpie gateway: folds spent tool output into deterministic stubs across the Anthropic, OpenAI Chat, OpenAI Responses and Gemini protocols, and archives the originals on disk.",
+  "type": "module",
+  "license": "MIT",
+  "keywords": [
+    "magpie",
+    "magpie-plugin",
+    "middleware",
+    "context",
+    "compression",
+    "folding"
+  ],
+  "files": [
+    "switchman.middleware.js",
+    "switchman.hooks.js",
+    "switchman.archive.js",
+    "switchman.options.js",
+    "switchman.tokens.js",
+    "switchman.hash.js",
+    "switchman.stub.js",
+    "switchman.kernel.js",
+    "switchman.units.js",
+    "switchman.plan.js",
+    "switchman.proto.js",
+    "switchman.proto.anthropic.js",
+    "switchman.proto.chat.js",
+    "switchman.proto.responses.js",
+    "switchman.proto.google.js",
+    "README.md",
+    "LICENSE"
+  ],
+  "scripts": {
+    "test": "node --test test/"
+  },
+  "engines": {
+    "node": ">=18"
+  },
+  "magpie": {
+    "name": "Switchman",
+    "middleware": "./switchman.middleware.js",
+    "hooks": "./switchman.hooks.js",
+    "options": {
+      "mode": "fold",
+      "archive": true,
+      "archiveDir": "~/.config/magpie/switchman/archive",
+      "gatewayTimeoutMs": 10000
+    },
+    "summary": {
+      "zh": "自动折叠上下文：把已经用不到的大段工具输出换成一行可逆的占位符（保留首尾几行与原文位置），原文由 Bun 钩子落盘归档，模型随时能用自带的读文件工具取回。只改发给模型的视图，不动客户端的会话记录；未触发折叠的请求原字节放行，前缀缓存零扰动。",
+      "en": "Automatic context folding: spent tool output is replaced in flight by a deterministic, reversible stub (first and last lines plus the location of the original), while a Bun hook archives the original on disk so the model can read it back with its own file tools. Only the view sent to the model changes; the client's transcript is never touched, and a request with nothing to fold is passed through byte for byte."
+    }
+  }
+}
