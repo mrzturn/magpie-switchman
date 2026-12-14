@@ -19,6 +19,7 @@ import { computeAtomIds, atomBounds, snapToAtoms } from "./switchman.acp.atoms.j
 import { computeProtection } from "./switchman.acp.protect.js";
 import { countMessageTokens, numericRefOf, isSynthetic, isUnfoldableCore } from "./switchman.acp.message.js";
 import { countSummaryTokens } from "./switchman.acp.nudge.js";
+import { isRetiredPointer } from "./switchman.acp.parse.js";
 
 /** 摘要太长时工具结果里最多回显的范围数 */
 const LISTED_RANGES = 3;
@@ -151,6 +152,9 @@ function applySingleRange(ctx) {
   }
   if (summary.length > config.maxSummaryLength) {
     return { error: `Summary too long for ${spec.startId}–${spec.endId} (${summary.length} chars, max ${config.maxSummaryLength}). Compress in smaller batches.` };
+  }
+  if (isRetiredPointer(summary)) {
+    return { error: `That is a retired-call pointer, not a summary, for ${spec.startId}–${spec.endId}. Write what the range actually covered.` };
   }
 
   // —— 1. 解析边界 ——

@@ -500,6 +500,8 @@ test("Anthropic 适配：成功的 compress 调用在视图里都换成短指针
   const keep = run(b, state, 3000);
   const call1 = keep.view.find((v) => v.toolCallId === "call1");
   assert.match(call1.inputOverride.content, /retired compress call\] — summary kept in block b1/);
+  // 首行的范围头保留：模型照着最近的例子写新调用，例子必须始终示范正确格式
+  assert.ok(call1.inputOverride.content.startsWith("m00001–m00002\n" + "[switchman: retired compress call]"), call1.inputOverride.content);
   // 又一次成功的调用
   push("call2", "m00003–m00004\n" + "T".repeat(300));
   run(b, state, 4000);

@@ -13,6 +13,7 @@ export { anthropicToCore, applyView, findTool, usageOfResponse } from "./switchm
 export { computeAtomIds, atomBounds, snapToAtoms } from "./switchman.acp.atoms.js";
 export { countMessageTokens } from "./switchman.acp.message.js";
 export { refToIndex, indexToRef, blockRefToIndex } from "./switchman.acp.refs.js";
+export { censusOf, CENSUS_CATEGORIES, stubInfoOf } from "./switchman.acp.census.js";
 
 import { processTurn, collectContent, callKeyOfContent } from "./switchman.acp.view.js";
 import { applyCompression, deactivateBlock } from "./switchman.acp.apply.js";
@@ -27,7 +28,7 @@ export const ACP_KERNEL_VERSION = 1;
 /**
  * 工具执行前的准备：在状态副本上跑一遍 processTurn（不发 nudge），
  * 得到与网关上一请求一致的 refs、可压缩区间与决策。
- * state 为空时给一份新状态。返回 { state, messages, ranges, decision, limit, tokenCount, tokenCountSource }。
+ * state 为空时给一份新状态。返回 { state, messages, view, ranges, decision, limit, tokenCount, tokenCountSource }。
  */
 export function openSession(opts) {
   const state = opts.state ? opts.state : initialAcpState();
@@ -57,6 +58,8 @@ export function openSession(opts) {
     tokenCount: probe.contextTokens,
     tokenCountSource: probe.tokenCountSource,
     viewTokens: probe.breakdown,
+    // 视图本身也交给调用方：插件的面板按它画出「模型这一步实际看到了什么」（DNA 条带）
+    view: probe.view,
   };
 }
 

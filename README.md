@@ -145,13 +145,30 @@ magpie 先跑 Bun 钩子、再跑同步中间件。两边调用**同一个纯函
 - **原子**：工具调用与它的结果、推理块与它后面的正文，永远一起折或一起留。范围会先向外扩到原子边界。
 - **保护区**：结尾至少 3 条消息、且累计 5,000 token 以内的内容不动；用户最后一条消息、首条消息从不折。范围碰到保护区会被截断到它之前，并在回执里说明。
 - **必须更省**：原文不足 5,000 字符的范围被拒绝；摘要过短（< 50 字符）或过长（> 20,000）被拒绝，并逐条给出原因。
-- **旧的 compress 调用**：摘要已经在块里渲染了，视图里旧的调用参数换成一行短指针；最新一次成功的原样保留（它的回执是模型确认压缩成功的依据）。
+- **旧的 compress 调用**：摘要已经在块里渲染了，视图里旧的调用参数换成一行短指针（范围头那一行保留，模型照着最近的例子写新调用）；最新一次成功的原样保留（它的回执是模型确认压缩成功的依据）。照抄这行指针再调一次会被直接拒绝，并说明原因。
 - **历史被重写**（客户端自己压缩过、用户回退或分叉）：旧的 ref 全部作废，会话状态从头建立。
 - 请求体没动过的部分逐字节不变：字符串 `content` 仍是字符串，客户端打的 `cache_control` 原位保留。
 
 ### 发布内核给客户端插件
 
 ZCode 安装插件时是把它**拷贝**进自己的缓存目录，没法靠相对路径找到这里的内核。所以 Bun 钩子把内核模块发布到 `<kernelDir>/<指纹>/`，由 `current.json` 指明当前版本；指纹由文件大小与修改时间算出，没变就什么都不做。客户端插件从那里加载，两边跑的永远是同一份代码。
+
+发布的文件 = `switchman.acp.*.js` 加上它依赖的 `switchman.tokens.js` / `switchman.hash.js` / `switchman.options.js` / `switchman.stub.js`，目录里另有一份 `package.json`（`"type": "module"`），客户端直接 `import` 不会有警告。
+
+## 每步明细
+
+摘要模式下，每个主线请求在会话目录里追加一行 `turns.jsonl`，记下这一步上下文的完整拆分，供 ZCode 插件的「上下文 DNA」面板画图：
+
+| 字段 | 内容 |
+|---|---|
+| `est` | 按阅读顺序逐条归类的估算：`system` 系统提示（含压缩提示）、`tools` 工具声明、`summary` 摘要块、`user` / `assistant` / `reasoning`、`toolCall` / `toolResult`、`folded` 已折成桩的工具结果、`meta` 压缩工具自身的调用与结果、`nudge`、`other` |
+| `blocks` | 这一步视图里的摘要块清单：编号、层级、覆盖范围、原文与摘要的 token 数、取代了哪些子块 |
+| `events` | 这一步记下的结构性事件：`start` / `reset`、`block`（生成摘要块）、`distill`（多块蒸成一块）、`expand`（块被展开）、`nudge`（内核提示压缩） |
+| `folds` / `ccr` | 视图里的桩（归档 ref、原文 token）；`ccr` 是其中这一步**新**折的 |
+| `ops` / `growth` / `thr` | 内核决策的依据：T1 可压缩原文、T2 / T3 待蒸馏、自上次提示以来的增长、三档阈值 |
+| `usage` | 上游实报的提示与输出 token，响应回来后补上；没有等到响应的那一步标 `abandoned` |
+
+同一个内核模块 `switchman.acp.census.js` 负责逐条归类：网关落盘与客户端插件画 DNA 用的是同一份代码，所以面板里「这一步的拆分」与时间线上那一步完全对得上。写入是尽力而为——磁盘不可写时请求照常，magpie 日志里有一行 `turns not written`。会话被重置时随目录一起从头记；侧路请求（同一会话历史的辅助请求）不记。
 
 ## 配置
 
@@ -251,17 +268,18 @@ Switchman 的折叠策略直接取自 bili 的 acp-kernel（`kernel/src`）：
 - 摘要压缩支持全部四种协议（Anthropic、Chat Completions、Responses、Gemini），但需要客户端装有注册 `compress` 工具的插件（现成的是 [magpie-switchman-zcode-plugin](https://github.com/mrzturn/magpie-switchman-zcode-plugin)）。其它 Agent 想用，需要按同样的工具名与约定自行注册。
 - 会话 id 取自 magpie 的 `ctx.session`（退一步用 `metadata.user_id` 里的 `session_id`）。两者都没有的请求不走摘要模式。
 - 摘要的质量取决于模型：它可能在该折的时候不折，也可能写出偏薄的摘要。规则文本在尽力约束，回执与 `acp_status` 让它看得到结果，但内核没法替它判断"这段是否真的用完了"。
+- 每步明细里的类别拆分是**估算**（上游只报总数）；图片、文档这类不透明块按字符量不出 token。客户端面板用最近几步「实报 ÷ 估算」把拆分校准到实报的总量上，并标明哪些是实报、哪些是估算。
 
 ## 隐私
 
 归档的是**对话原文的明文**：工具输出、assistant 消息等。文件权限 `0600`、目录 `0700`，只给本机当前用户；按内容哈希命名，30 天没有被任何请求引用后自动清理。不想要这份落盘就设 `archive: false`——折叠照常工作，只是不可取回。卸载插件后归档目录不会自动删除，需要自己删 `~/.config/magpie/switchman`。
 
-摘要压缩另有**会话数据**（`sessions/<会话 id>/`）：状态、消息库（同样是对话原文，供取回与检索）、实测 token 数、模型与工具名。权限同样是 `0600`，7 天没有活动后整个会话目录被清理（`sessionMaxAgeDays`）。不想要就设 `summaries: false`。`kernel/` 下是内核代码的副本，不含对话内容。
+摘要压缩另有**会话数据**（`sessions/<会话 id>/`）：状态、消息库（同样是对话原文，供取回与检索）、实测 token 数、模型与工具名，以及每步明细 `turns.jsonl`（只有 token 拆分、块编号与事件，不含正文）。权限同样是 `0600`，7 天没有活动后整个会话目录被清理（`sessionMaxAgeDays`）。不想要就设 `summaries: false`。`kernel/` 下是内核代码的副本，不含对话内容。
 
 ## 开发
 
 ```sh
-npm test          # Node 18+，无依赖，206 个用例
+npm test          # Node 18+，无依赖，236 个用例
 ```
 
 | 文件 | 职责 |
@@ -279,12 +297,13 @@ npm test          # Node 18+，无依赖，206 个用例
 | `switchman.options.js` | 默认值、容错合并、内置窗口表 |
 | `switchman.gateway.js` | 摘要压缩的每请求处理：认工具 → CCR → 内核 → 写回 → 落盘 |
 | `switchman.session.js` | 会话存储：状态、消息库、usage、过期清理（只在 Bun 侧使用） |
+| `switchman.turns.js` | 每步明细：从视图与决策拼出一行记录、追加与回填实报（只在 Bun 侧使用） |
 | `switchman.kernel-publish.js` | 把内核发布到共享目录，供客户端插件加载（只在 Bun 侧使用） |
-| `switchman.acp.*.js` | 摘要内核（纯函数，21 个模块）：`config` 默认值 · `state` 状态形状 · `refs` 消息编号 · `atoms` 原子 · `message` 公共小件 · `protect` 软保护区 · `recommend` 可压缩区间 · `nudge` 触发决策与文案 · `rules` 规则文本 · `parse` 参数解析 · `apply` 应用折叠与分层 · `view` 每请求视图 · `tools` 工具定义与系统提示 · `report` 状态与检索 · `wire` 线协议拼装骨架 · `anthropic` / `chat` / `responses` / `google` 四协议适配 · `protocols` 协议分派 · `index` 公开入口 |
+| `switchman.acp.*.js` | 摘要内核（纯函数，22 个模块）：`config` 默认值 · `state` 状态形状 · `refs` 消息编号 · `atoms` 原子 · `message` 公共小件 · `protect` 软保护区 · `recommend` 可压缩区间 · `nudge` 触发决策与文案 · `rules` 规则文本 · `parse` 参数解析 · `apply` 应用折叠与分层 · `view` 每请求视图 · `tools` 工具定义与系统提示 · `report` 状态与检索 · `census` 逐条归类 token（每步明细与面板共用） · `wire` 线协议拼装骨架 · `anthropic` / `chat` / `responses` / `google` 四协议适配 · `protocols` 协议分派 · `index` 公开入口 |
 
 中间件与钩子必须是同一套判定：任何影响"折哪些"的改动都只应落在 `switchman.plan.js` / `switchman.kernel.js` 里，两边自动一致。`test/archive.test.js` 里有钩子与中间件计划一致性的用例。
 
-摘要内核的同一个不变量更要紧：**网关钩子与客户端插件必须跑同一份代码**。`switchman.acp.index.js` 是唯一的公开入口；它只依赖 `switchman.tokens.js`、`switchman.hash.js`、`switchman.options.js`，这四个加上 `switchman.acp.*.js` 就是发布的全部文件（`switchman.kernel-publish.js` 的白名单）。
+摘要内核的同一个不变量更要紧：**网关钩子与客户端插件必须跑同一份代码**。`switchman.acp.index.js` 是唯一的公开入口；它只依赖 `switchman.tokens.js`、`switchman.hash.js`、`switchman.options.js`、`switchman.stub.js`，这些加上 `switchman.acp.*.js` 就是发布的全部文件（`switchman.kernel-publish.js` 的白名单）。
 
 ## 实测记录
 

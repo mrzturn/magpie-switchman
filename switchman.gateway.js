@@ -6,6 +6,7 @@
 //   3. 摘要内核：分配 ref、裁掉已折进块里的历史、渲染摘要、决定要不要发 nudge
 //   4. 写回请求体：system 末尾追加静态说明，视图末尾追加 nudge
 //   5. 落盘：状态、消息库、会话元信息
+//   6. 每步明细：把这一步模型实际看到的视图逐类量一遍，追加到会话目录的 turns.jsonl（旁路，失败不影响请求）
 //
 // 任何一步出错都由钩子兜住：请求按原样放行。
 
@@ -19,6 +20,7 @@ import * as PROTO from "./switchman.acp.protocols.js";
 import { resolveSessionsDir, sessionKeyOf, loadSession, saveSession, saveUsage, compareHistory, resetSession, collectSessionGarbage, initialAcpState } from "./switchman.session.js";
 import { ensureKernelPublished, resolveKernelRoot } from "./switchman.kernel-publish.js";
 import { resolveAcpConfig, processTurn, renderNudgeText, buildCompressSystemPrompt, isAcpState } from "./switchman.acp.index.js";
+import { journalTurn, completeTurn, ledgerOf, systemTextOf } from "./switchman.turns.js";
 
 function prefixOf(name) {
   const at = name.lastIndexOf("__");
@@ -125,6 +127,7 @@ export function runSummaryRequest(args) {
   // —— 2. CCR 折叠：先把超长工具结果换成占位符 ——
   const plan = planRequest(body, protocol, ctx.model, o);
   let folded = 0;
+  const ccrApplied = []; // 这个请求里生效的 CCR 折叠（归档 ref、原文 token）；其中哪些是这一步新折的，由 journalTurn 比对上一步判定
   let original = null; // CCR 改写前的核心消息：只为取稳定的消息 id
   if (plan && plan.applied.length > 0) {
     // 占位符改的是文本，而消息 id 是内容的哈希。id 必须按改写前的原文算：否则同一个单元在
@@ -145,6 +148,10 @@ export function runSummaryRequest(args) {
     }
     applyPlan(plan);
     folded = plan.applied.length;
+    for (let i = 0; i < plan.applied.length; i++) {
+      const a = plan.applied[i];
+      ccrApplied.push({ ref: a.ref, orig: a.unit ? a.unit.tokens : null, what: a.unit && a.unit.tool ? "tool result " + a.unit.tool : a.unit ? a.unit.kind : null });
+    }
   }
 
   // —— 3. 摘要内核 ——
@@ -174,6 +181,8 @@ export function runSummaryRequest(args) {
     }
   }
   const state = sidecar ? JSON.parse(JSON.stringify(sess.state)) : sess ? sess.state : initialAcpState();
+  // 每步明细要用「处理前 / 处理后」的活动块差分出这一步发生的事（新块、蒸馏、展开）
+  const before = ledgerOf(state);
   const usage = sess && sess.usage && typeof sess.usage.input === "number" ? sess.usage : null;
   const result = processTurn({
     messages: cores,
@@ -186,10 +195,9 @@ export function runSummaryRequest(args) {
     injectNudge: !sidecar,
   });
   const nudge = result.view.find((v) => v.synthetic === "nudge");
-  const out = PROTO.applyViewOf(protocol, body, cores, slots, result.view, {
-    systemText: buildCompressSystemPrompt(tools),
-    nudgeText: nudge ? renderNudgeText(result.decision, { toolName: compressTool, protocol, prompts: result.decision.prompts }).text : "",
-  });
+  const promptText = buildCompressSystemPrompt(tools);
+  const nudgeText = nudge ? renderNudgeText(result.decision, { toolName: compressTool, protocol, prompts: result.decision.prompts }).text : "";
+  const out = PROTO.applyViewOf(protocol, body, cores, slots, result.view, { systemText: promptText, nudgeText });
 
   // —— 5. 落盘：侧路请求不动主会话；主线有新消息、内核改了状态、补基线、或是新会话才写 ——
   if (!sidecar) {
@@ -221,6 +229,33 @@ export function runSummaryRequest(args) {
         // 刷新失败无妨
       }
     }
+  }
+  // —— 6. 每步明细：这一步模型实际看到的视图逐类量一遍。纯旁路——写不进去只是面板少一根柱子 ——
+  if (!sidecar) {
+    const bodySystem = systemTextOf(protocol, body);
+    journalTurn({
+      dir: sessionDir(sessionsRoot, key),
+      fresh: generation !== "continue",
+      at: start,
+      ms: Date.now() - start,
+      generation,
+      model: ctx.model,
+      protocol,
+      limit,
+      systemText: bodySystem && promptText ? bodySystem + "\n\n" + promptText : bodySystem || promptText,
+      tools: body.tools,
+      view: result.view,
+      state,
+      nudgeText,
+      contextTokens: result.contextTokens,
+      tokenCountSource: result.tokenCountSource,
+      messages: cores.length,
+      before,
+      ccr: ccrApplied,
+      nudge,
+      decision: result.decision,
+      onError: (e) => console.log("switchman [acp] turns not written — " + (e && e.message)),
+    });
   }
   collectSessionGarbage(sessionsRoot, o.sessionMaxAgeDays, start);
 
@@ -271,6 +306,12 @@ export function recordUsage(args) {
   }
   if (!isAcpState(state)) return false;
   saveUsage(dir, usage);
+  // 顺手把实报 usage 回填到这一步的明细上（旁路：失败不影响 usage 记账）
+  try {
+    completeTurn(dir, usage);
+  } catch (e) {
+    // 明细回填失败无妨
+  }
   return true;
 }
 

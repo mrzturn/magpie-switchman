@@ -126,8 +126,10 @@ test("内核发布：发布到指纹目录、写 current.json，内容与插件�
   const current = JSON.parse(fs.readFileSync(fileIn(root, "current.json"), "utf8"));
   assert.equal(current.fingerprint, a.fingerprint);
   assert.deepEqual(current.files, kernelFiles(PLUGIN_DIR));
+  // 发布目录自带 ESM 声明：否则插件每次动态导入内核都会报 MODULE_TYPELESS_PACKAGE_JSON 警告
+  assert.equal(fs.readFileSync(fileIn(a.dir, "package.json"), "utf8"), '{"type":"module","private":true}\n');
   for (const name of current.files) {
-    assert.ok(/^switchman\.(acp\.[a-z]+|tokens|hash|options)\.js$/.test(name), "只发布内核及其依赖: " + name);
+    assert.ok(/^switchman\.(acp\.[a-z]+|tokens|hash|options|stub)\.js$/.test(name), "只发布内核及其依赖: " + name);
     assert.equal(fs.readFileSync(fileIn(a.dir, name), "utf8"), fs.readFileSync(fileIn(PLUGIN_DIR, name), "utf8"), name);
   }
   const mod = await import(new URL("file://" + fileIn(a.dir, "switchman.acp.index.js")).href);

@@ -19,9 +19,10 @@ import { decideNudge, stampNudgeShown, rideDownStamps, resolvePrompts, countSumm
 import { resolveGrowthTokens } from "./switchman.acp.config.js";
 import { hash64 } from "./switchman.hash.js";
 import { countMessageTokens, numericRefOf, isSynthetic, isUnfoldableCore } from "./switchman.acp.message.js";
+import { RETIRED_MARK, parseHeader } from "./switchman.acp.parse.js";
 
 export const SUMMARY_HEADER = "[Compressed conversation section]";
-export const RETIRED_MARK = "[switchman: retired compress call]";
+export { RETIRED_MARK };
 /** decompress 一次最多回显这么多字符（约 6K token）：再大就该按更窄的范围分次取 */
 export const DECOMPRESS_MAX_CHARS = 24000;
 
@@ -254,7 +255,23 @@ function rewriteCompressCall(out, m, state, latestAny, isCompressCall) {
   const mine = state.blocks.filter((b) => b.callKey === key);
   if (mine.length === 0 && key === latestAny) return;
   const target = mine.length > 0 ? "summary kept in block " + mine.map((b) => b.blockId).join(", ") : "failed: no block was created";
-  out.inputOverride = Object.assign({}, m.input, { content: RETIRED_MARK + " — " + target + ". Use acp_status / decompress to recall." });
+  out.inputOverride = Object.assign({}, m.input, { content: retiredContentOf(m.input, target) });
+}
+
+/**
+ * 旧调用换成短指针时保留它首行的范围头：模型写新调用时照着最近的例子学，
+ * 所以例子必须始终示范正确格式（否则一次失败之后，后面的调用会连着抄指针、连着失败）。
+ * 摘要本身换掉——它由块渲染，不必在调用参数里重复出现。
+ */
+function retiredContentOf(input, target) {
+  const c = input && typeof input === "object" ? input.content : input;
+  let head = "";
+  if (typeof c === "string") {
+    const nl = c.indexOf("\n");
+    const line = (nl < 0 ? c : c.slice(0, nl)).trim();
+    if (line.length > 0 && line.length <= 200 && parseHeader(line)) head = line + "\n";
+  }
+  return head + RETIRED_MARK + " — " + target + ". Use acp_status / decompress to recall.";
 }
 
 /** 视图里的一条消息：原样带上它在原列表里的下标 */

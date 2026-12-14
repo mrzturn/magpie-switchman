@@ -13,6 +13,15 @@ const BLOCK = "b\\d{1,9}";
 // 行首的范围头：m–m、b–b、单个 m、单个 b，后面可跟主题文字（同一行）
 const HEADER = new RegExp(`^\\s*(${REF}|${BLOCK})(?:\\s*[–\\-—~…]\\s*(${REF}|${BLOCK}))?\\s*(.*)$`, "i");
 
+/** 视图里替换旧 compress 调用摘要的短指针（见 view.js 的 rewriteCompressCall） */
+export const RETIRED_MARK = "[switchman: retired compress call]";
+
+/** 一段「摘要」是不是只是那个短指针（指针后面至多再带一两句说明）；正文里提到指针的不算 */
+export function isRetiredPointer(summary) {
+  const t = typeof summary === "string" ? summary.trim() : "";
+  return t.startsWith(RETIRED_MARK) && t.length <= RETIRED_MARK.length + 240;
+}
+
 function normId(id) {
   if (typeof id !== "string") return null;
   const s = id.trim().toLowerCase();
@@ -22,7 +31,7 @@ function normId(id) {
 }
 
 /** 从一行里认出范围头；不是范围头返回 null */
-function parseHeader(line) {
+export function parseHeader(line) {
   // 主题里也可能出现 mNNNNN，所以只认行首、且分隔符两侧都是 ref 的写法
   const m = line.match(HEADER);
   if (!m) return null;
@@ -111,6 +120,16 @@ export function parseCompressArgs(args) {
       }
     }
     const ranges = parseLineForm(content).filter((r) => r.summary !== "" || r.topic !== "");
+    // 模型照抄了视图里的短指针（那段对话早已压缩过）：直接说清楚，别让它拿着同一段文本反复重试
+    if (ranges.every((r) => isRetiredPointer(r.summary)) && (ranges.length > 0 || trimmed.startsWith(RETIRED_MARK))) {
+      return {
+        ok: false,
+        ranges: [],
+        error:
+          "That is a retired compress call (its summary already lives in a block), not a new compression. " +
+          "Run acp_status, pick a current compressible range and write a fresh summary under its header line.",
+      };
+    }
     if (ranges.length === 0) {
       return {
         ok: false,

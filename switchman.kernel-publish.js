@@ -12,8 +12,8 @@ import os from "node:os";
 import path from "node:path";
 import { hash64 } from "./switchman.hash.js";
 
-/** 内核依赖的非 acp 模块 */
-const DEPENDENCIES = ["switchman.tokens.js", "switchman.hash.js", "switchman.options.js"];
+/** 内核依赖的非 acp 模块（census 要认桩，所以把 stub 也带上） */
+const DEPENDENCIES = ["switchman.tokens.js", "switchman.hash.js", "switchman.options.js", "switchman.stub.js"];
 /** 文件名白名单：只发布这些形状的文件名（纯 basename，不含任何路径分隔符） */
 const NAME_OK = /^[A-Za-z0-9._-]+$/;
 /** 保留最近几个版本：旧版本可能还被某个运行中的插件进程用着 */
@@ -48,7 +48,7 @@ export function resolveKernelRoot(configured, archiveDir) {
   return expandHome(base);
 }
 
-/** 参与发布的文件：switchman.acp.*.js 加上它们依赖的三个模块 */
+/** 参与发布的文件：switchman.acp.*.js 加上它们依赖的非 acp 模块 */
 export function kernelFiles(pluginDir) {
   let names;
   try {
@@ -123,6 +123,8 @@ export function ensureKernelPublished(pluginDir, kernelRoot, now) {
       fs.rmSync(tmp, { recursive: true, force: true });
       fs.mkdirSync(tmp, { recursive: true, mode: 0o700 });
       for (const name of files) fs.copyFileSync(fileIn(pluginDir, name), fileIn(tmp, name));
+      // 声明成 ESM：目录里没有 package.json 时，Node 每次导入都会报 MODULE_TYPELESS_PACKAGE_JSON 警告
+      fs.writeFileSync(fileIn(tmp, "package.json"), '{"type":"module","private":true}\n', { mode: 0o600 });
       fs.rmSync(dir, { recursive: true, force: true });
       fs.renameSync(tmp, dir);
       const tmpJson = fileIn(kernelRoot, "current.json.tmp");

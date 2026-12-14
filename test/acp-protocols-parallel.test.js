@@ -108,8 +108,9 @@ for (const protocol of PROTOCOLS) {
     assertStillValid(out, protocol, body, protocol);
     const args = compressArgsOf(out, protocol);
     assert.equal(args.length, 2);
-    assert.ok(args[0].startsWith(RETIRED) && args[0].includes("block b1"), protocol + ": 旧调用换成短指针: " + args[0]);
-    assert.ok(args[1].startsWith(RETIRED) && args[1].includes("block b2"), protocol + ": 最新一次成功的调用也换成短指针: " + args[1]);
+    // 旧调用换成「范围头 + 短指针」：头留在首行示范格式，所以这里断言包含而不是开头
+    assert.ok(args[0].includes(RETIRED) && args[0].includes("block b1"), protocol + ": 旧调用换成短指针: " + args[0]);
+    assert.ok(args[1].includes(RETIRED) && args[1].includes("block b2"), protocol + ": 最新一次成功的调用也换成短指针: " + args[1]);
     // 摘要本身仍在视图里（由块渲染），只是不再在调用参数里重复
     const all = texts(out, protocol);
     assert.equal(all.some((t) => t.includes("B".repeat(200))), true, protocol + ": b2 的摘要应在视图里");
