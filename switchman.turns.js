@@ -8,7 +8,9 @@ import { activeBlocks } from "./switchman.acp.state.js";
 import { CENSUS_CATEGORIES, censusOf } from "./switchman.acp.census.js";
 
 export const TURNS_FILE = "turns.jsonl";
-export const TURNS_VERSION = 1;
+// v2：已完成的 compress 轮（思考 + 调用 + 结果）不再出现在视图里（见 switchman.acp.view.js 的 droppedCompressTurns）。
+// 面板按每步的 v 决定重建这一步时用哪种视图规则，v1 的历史步仍按旧规则（旧调用换成短指针）还原
+export const TURNS_VERSION = 2;
 
 /**
  * 请求自带的系统提示文本。四种协议放的位置不同：anthropic 在 body.system（字符串或文本块数组），

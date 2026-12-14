@@ -4,7 +4,7 @@
 //   1. assign-refs   新消息领 ref；首次见到时记下它的 token 数（标签里的数字从此不变）
 //   2. 保护与推荐   算出软保护区、可压缩区间
 //   3. 视图          被活动块覆盖的消息从视图里拿掉，换成一条摘要消息；
-//                    旧的 compress 调用换成短指针（摘要已在块里，不必重复出现）；
+//                    已完成的 compress 轮（写摘要的思考 + 调用 + 结果）整个退出，摘要块之间不留缝；
 //                    给可见消息加 <acp> 标签
 //   4. 决策          要不要发 nudge、发哪一层；发就盖戳并追加在视图末尾
 //
@@ -19,10 +19,8 @@ import { decideNudge, stampNudgeShown, rideDownStamps, resolvePrompts, countSumm
 import { resolveGrowthTokens } from "./switchman.acp.config.js";
 import { hash64 } from "./switchman.hash.js";
 import { countMessageTokens, numericRefOf, isSynthetic, isUnfoldableCore } from "./switchman.acp.message.js";
-import { RETIRED_MARK, parseHeader } from "./switchman.acp.parse.js";
 
 export const SUMMARY_HEADER = "[Compressed conversation section]";
-export { RETIRED_MARK };
 /** decompress 一次最多回显这么多字符（约 6K token）：再大就该按更窄的范围分次取 */
 export const DECOMPRESS_MAX_CHARS = 24000;
 
@@ -158,14 +156,8 @@ function buildView(messages, state, config, metaToolNames, protection) {
     if (at < 0) unplaced.push(b);
     else renderAt.set(at, (renderAt.get(at) || []).concat(b));
   }
-  // compress 调用：摘要已由块渲染，调用参数换成短指针，不在上下文里重复占一份；
-  // 只有没有对应块的最新一次调用（失败或待定）原样保留，模型可以据此重试
-  const isCompressCall = (m) => m.contentType === "tool-call" && metaToolNames.has(m.toolName);
-  let latestAny = null;
-  for (let i = 0; i < messages.length; i++) {
-    const m = messages[i];
-    if (isCompressCall(m)) latestAny = callKeyOf(m.input);
-  }
+  // 已完成的 compress 轮整个退出视图：摘要已由块渲染，留下的调用、结果和写摘要的思考只会成为块之间的缝
+  const dropped = droppedCompressTurns(messages, metaToolNames, state);
 
   const view = [];
   const breakdown = { system: 0, tool: 0, summaries: 0, text: 0, reasoning: 0 };
@@ -178,7 +170,7 @@ function buildView(messages, state, config, metaToolNames, protection) {
 
   for (let i = 0; i < messages.length; i++) {
     const m = messages[i];
-    if (!m || isSynthetic(m)) continue;
+    if (!m || isSynthetic(m) || dropped.has(m.id)) continue;
     const blocksHere = renderAt.get(i);
     if (blocksHere) {
       closeRun();
@@ -195,10 +187,8 @@ function buildView(messages, state, config, metaToolNames, protection) {
       continue;
     }
     if (!ref) {
-      // 没有 ref 的消息（system、图片、固定不动的首条消息、compress 调用）：原样进视图，不计入可压缩量
-      const plain = withSrc(m, i);
-      rewriteCompressCall(plain, m, state, latestAny, isCompressCall);
-      view.push(plain);
+      // 没有 ref 的消息（system、图片、固定不动的首条消息、还没有对应块的 compress 调用）：原样进视图，不计入可压缩量
+      view.push(withSrc(m, i));
       continue;
     }
     // 受保护的可折消息连成一段，记进保护区清单（nudge 里标成 protected）；遇到可折的消息才断开
@@ -244,7 +234,7 @@ function buildView(messages, state, config, metaToolNames, protection) {
 /**
  * 一次 compress 调用的身份：它 content 参数的哈希。
  * 请求里拿不到工具调用的 ID（那只在客户端钩子里有），但调用参数是确定的——
- * 块记住「我是哪次调用创建的」，视图里的旧调用才能换成短指针。
+ * 块记住「我是哪次调用创建的」，视图才能认出哪些 compress 轮已经完成。
  */
 export function callKeyOfContent(input) {
   const c = input && typeof input === "object" ? input.content : input;
@@ -254,32 +244,58 @@ export function callKeyOfContent(input) {
 const callKeyOf = (input) => callKeyOfContent(input);
 
 /**
- * compress 调用：参数里的摘要换成短指针（摘要本身由块渲染，不必重复出现）。
- * 只有还没有对应块的最新一次调用（失败或待定）原样保留，模型可以据此重试。
+ * 要退出视图的 compress 轮：返回这些核心消息的 id 集合。
+ * 一次 compress 调用在两种情况下整轮退出：摘要已由块承接（块的 callKey 与它相同），或它已被更新的一次调用取代。
+ * 只有还没有对应块的最新一次调用（失败或待定）留着，模型可以据此重试。
+ * 一轮 = 调用 + 它的结果 + 这一轮写摘要的思考。调用与结果一定一起退出，不会留下没有结果的调用。
+ * 思考只在不妨碍别人的前提下退出：
+ *   - 只退与调用同属一段连续 assistant 核心的 reasoning（Anthropic 的 thinking 块、Chat 的 reasoning_content、
+ *     Gemini 未带签名的 thought、Responses 的 reasoning 条目）；
+ *   - 这一段里还有别的调用留在视图（普通工具调用、待重试的 compress 调用）时思考不动——
+ *     带工具调用的 assistant 轮必须带着自己的思考（Anthropic 的签名思考、Responses 的 reasoning 条目）。
+ * activeIds 给定时只认这些块的 callKey（面板重建历史步时传那一步的活动块）；不给 = 全部块。
  */
-function rewriteCompressCall(out, m, state, latestAny, isCompressCall) {
-  if (!isCompressCall(m)) return;
-  const key = callKeyOf(m.input);
-  const mine = state.blocks.filter((b) => b.callKey === key);
-  if (mine.length === 0 && key === latestAny) return;
-  const target = mine.length > 0 ? "summary kept in block " + mine.map((b) => b.blockId).join(", ") : "failed: no block was created";
-  out.inputOverride = Object.assign({}, m.input, { content: retiredContentOf(m.input, target) });
-}
-
-/**
- * 旧调用换成短指针时保留它首行的范围头：模型写新调用时照着最近的例子学，
- * 所以例子必须始终示范正确格式（否则一次失败之后，后面的调用会连着抄指针、连着失败）。
- * 摘要本身换掉——它由块渲染，不必在调用参数里重复出现。
- */
-function retiredContentOf(input, target) {
-  const c = input && typeof input === "object" ? input.content : input;
-  let head = "";
-  if (typeof c === "string") {
-    const nl = c.indexOf("\n");
-    const line = (nl < 0 ? c : c.slice(0, nl)).trim();
-    if (line.length > 0 && line.length <= 200 && parseHeader(line)) head = line + "\n";
+export function droppedCompressTurns(messages, metaToolNames, state, activeIds) {
+  const isCompressCall = (m) => m.contentType === "tool-call" && metaToolNames.has(m.toolName);
+  const isDraft = (m) => m.role === "assistant" && (m.contentType === "reasoning" || (m.contentType === "opaque" && m.opaque === "reasoning"));
+  const retiredKeys = new Set();
+  for (const b of (state && Array.isArray(state.blocks) ? state.blocks : [])) {
+    if (b && b.callKey && (!activeIds || activeIds.has(b.blockId))) retiredKeys.add(b.callKey);
   }
-  return head + RETIRED_MARK + " — " + target + ". Use acp_status / decompress to recall.";
+  const calls = [];
+  for (let i = 0; i < messages.length; i++) {
+    const m = messages[i];
+    if (isCompressCall(m)) calls.push({ i, m, key: callKeyOf(m.input), gone: false });
+  }
+  // 最后一次调用：有块承接才退出；更早的调用：已被取代，一律退出
+  calls.forEach((c, k) => {
+    c.gone = k < calls.length - 1 || retiredKeys.has(c.key);
+  });
+  const goneIds = new Set();
+  for (const c of calls) if (c.gone) goneIds.add(c.m.id);
+
+  const dropped = new Set();
+  for (const c of calls) {
+    if (!c.gone) continue;
+    dropped.add(c.m.id);
+    for (let j = 0; j < messages.length; j++) {
+      const r = messages[j];
+      if (r && r.role !== "assistant" && r.toolCallId === c.m.toolCallId && (r.contentType === "tool-result" || r.opaque === "tool_result")) dropped.add(r.id);
+    }
+    // 这一段 assistant 核心的范围：一条消息里的各块在 cores 里连续，Responses 的相邻条目也是
+    let a = c.i;
+    let b = c.i;
+    while (a > 0 && messages[a - 1] && messages[a - 1].role === "assistant") a--;
+    while (b + 1 < messages.length && messages[b + 1] && messages[b + 1].role === "assistant") b++;
+    let shared = false;
+    for (let j = a; j <= b; j++) {
+      const x = messages[j];
+      if (x && x.contentType === "tool-call" && !goneIds.has(x.id)) shared = true;
+    }
+    if (shared) continue;
+    for (let j = a; j <= b; j++) if (isDraft(messages[j])) dropped.add(messages[j].id);
+  }
+  return dropped;
 }
 
 /** 视图里的一条消息：原样带上它在原列表里的下标 */

@@ -7,8 +7,9 @@
 //   messages[].reasoning_content                                 → 推理，只计 token
 //   image_url / input_audio / file 零件，system / developer 消息 → 不透明，从不折叠
 //   旧式 functions 调用（function_call 字段、role: "function"）→ 不产生核心消息，写回时原样放行
-// 槽位 { msg, part }：part ≥ 0 是 content 零件的下标；-1-k 是第 k 个工具调用；-2 是推理字段。
-// tool_calls 与 reasoning_content 不是可折叠的块：消息被盖住时整个不发送，留着时原样保留。
+// 槽位 { msg, part }：part ≥ 0 是 content 零件的下标；-1-k 是第 k 个工具调用；REASONING_PART 是推理字段。
+// tool_calls 与 reasoning_content 不是可折叠的块：消息被盖住时整个不发送，留着时原样保留；
+// 只有视图把它们单独摘掉时（已完成的 compress 轮）才从消息上去掉。
 //
 // 重建（同 bili 的 coreToOpenai）：role: "tool" 是独立的角色，每条工具结果各是一条消息，从不合并、
 // 从不被并入别的内容；合成的摘要 / nudge 只并进相邻的普通 user 消息，前一条是 tool 时另起一条 user。
@@ -16,6 +17,8 @@
 import { assemble, makeIdFactory, parseCallArgs, textOf } from "./switchman.acp.wire.js";
 
 const PART_TYPES = new Set(["text", "image_url", "input_audio", "file", "refusal"]);
+// 推理字段的槽位：单独取一个远离调用编号的值（以前记 -2，和第 2 个工具调用的槽位 -1-1 重合，写回时分不清谁是谁）
+const REASONING_PART = -1e9;
 
 /** content 统一成零件数组（字符串 → 一个 text 零件） */
 function partsOf(content) {
@@ -65,7 +68,7 @@ export function chatToCore(body) {
       }
     }
     if (typeof m.reasoning_content === "string" && m.reasoning_content !== "") {
-      add({ id: id("assistant|reasoning|" + m.reasoning_content), role: "assistant", contentType: "reasoning", text: m.reasoning_content }, mi, -2);
+      add({ id: id("assistant|reasoning|" + m.reasoning_content), role: "assistant", contentType: "reasoning", text: m.reasoning_content }, mi, REASONING_PART);
     }
     if (Array.isArray(m.tool_calls)) {
       for (let k = 0; k < m.tool_calls.length; k++) {
@@ -121,7 +124,7 @@ export function chatApplyView(body, cores, slots, view, extra) {
       o.messages = list;
     },
     applyItem: (m, slot, item) => {
-      if (slot.part === -2) return; // 推理字段从不改写
+      if (slot.part === REASONING_PART) return; // 推理字段从不改写
       if (slot.part < 0) {
         const tc = m.tool_calls[-1 - slot.part];
         if (tc && tc.function && item.inputOverride) tc.function.arguments = JSON.stringify(item.inputOverride);
@@ -131,23 +134,36 @@ export function chatApplyView(body, cores, slots, view, extra) {
       if (b && b.type === "text") b.text = textOf(item);
     },
     keepMessage: (m, keptList) => {
+      // 视图里摘掉的调用 / 推理（已完成的 compress 轮，见 view.js 的 droppedCompressTurns）：消息因别的零件还要留着时，
+      // 把它们从这条消息上摘掉，别发出没有结果的调用。调用与推理都还在视图里时一个字节不动（请求体逐字节稳定）
+      const keepPart = new Set(keptList.map((k) => k.slot.part));
+      const calls = Array.isArray(m.tool_calls) ? m.tool_calls.filter((tc, k) => keepPart.has(-1 - k)) : null;
+      const dropReasoning = typeof m.reasoning_content === "string" && m.reasoning_content !== "" && !keepPart.has(REASONING_PART);
+      const strip = (next) => {
+        if (calls && calls.length !== m.tool_calls.length) {
+          if (calls.length === 0) delete next.tool_calls;
+          else next.tool_calls = calls;
+        }
+        if (dropReasoning) delete next.reasoning_content;
+        return next;
+      };
       // 字符串 content 只可能对应一个文本块：没被改写就原样返回（请求体逐字节稳定）
       if (typeof m.content === "string") {
         const it = keptList.find((k) => k.slot.part >= 0);
         // 文本被折掉、消息却还要留着（给 tool_calls 当外壳）：留一条空内容的消息
-        if (!it) return Object.assign({}, m, { content: "" });
-        return !it.item.tag && it.item.text === m.content ? m : Object.assign({}, m, { content: textOf(it.item) });
+        if (!it) return strip(Object.assign({}, m, { content: "" }));
+        return !it.item.tag && it.item.text === m.content ? strip(m) : strip(Object.assign({}, m, { content: textOf(it.item) }));
       }
       // 零件数组：留下视图里还在的零件；不是内容零件的条目原样保留
       if (Array.isArray(m.content)) {
         const keep = new Set(keptList.map((k) => k.slot.part));
         const content = m.content.filter((b, i) => keep.has(i) || !(b && typeof b === "object" && PART_TYPES.has(b.type)));
         // 可折叠的文本全被折掉、又没有别的零件：别发空数组（上游会拒）
-        if (content.length === 0) return Object.assign({}, m, { content: Array.isArray(m.tool_calls) && m.tool_calls.length > 0 ? null : "" });
-        return Object.assign({}, m, { content });
+        if (content.length === 0) return strip(Object.assign({}, m, { content: calls && calls.length > 0 ? null : "" }));
+        return strip(Object.assign({}, m, { content }));
       }
       // 既不是字符串也不是数组（工具调用消息常见的 content: null）：没有可折叠的块，原样返回
-      return m;
+      return strip(m);
     },
     mergeUser: (prev, msg) => {
       prev.content = partsOf(prev.content).concat(partsOf(msg.content));

@@ -517,16 +517,19 @@ test("Anthropic 适配：折叠后追加新对话的请求体结构合法，摘�
   assert.ok(out.messages.some((m) => blocksOf(m).some((c) => tagged(c).startsWith('<acp tokens="'))), "可见消息带标签");
 });
 
-test("Anthropic 适配：成功的 compress 调用在视图里都换成短指针，没有块的最新一次调用原样保留", () => {
+test("Anthropic 适配：成功的 compress 调用整轮退出视图（调用 + 结果 + 写摘要的思考），没有块的最新一次调用原样保留", () => {
   const b = body(6, 100);
+  b.messages.pop(); // 去掉结尾那条用户消息，保持严格的角色交替（上游的形态）
   let state = initialAcpState();
-  const push = (id, content) => {
-    b.messages.push({ role: "assistant", content: [{ type: "tool_use", id, name: COMPRESS_TOOL, input: { content } }] });
+  // 一次 compress 轮：写摘要的思考 + 调用 + 结果，后面接模型的一句话
+  const push = (id, content, draft) => {
+    b.messages.push({ role: "assistant", content: [{ type: "thinking", thinking: draft, signature: "sig_" + id }, { type: "tool_use", id, name: COMPRESS_TOOL, input: { content } }] });
     b.messages.push({ role: "user", content: [{ type: "tool_result", tool_use_id: id, content: "[Compressed m00001–m00002 → 1 block(s), ~10 tokens saved.]" }] });
     b.messages.push({ role: "assistant", content: "ok" });
   };
   run(b, state, 1000);
-  push("call1", "m00001–m00002\n" + "S".repeat(300));
+  const draft1 = "D".repeat(400) + " one";
+  push("call1", "m00001–m00002\n" + "S".repeat(300), draft1);
   run(b, state, 2000);
   const loose = resolveAcpConfig({ minCompressRange: 0, appendOnly: false, preserveRecentMessages: 1, preserveRecentTokens: 0 });
   // 块靠「创建它的那次调用的 content 哈希」与历史里的调用对应（请求里拿不到工具调用的 ID）
@@ -535,29 +538,39 @@ test("Anthropic 适配：成功的 compress 调用在视图里都换成短指针
   const a1 = applyCompression({ state, messages: anthropicToCore(b).cores, ranges: [{ startId: "m00001", endId: "m00002", summary: "S".repeat(300) }], config: loose, metaToolNames: new Set([COMPRESS_TOOL]), callKey: callKeyOfContent({ content: content1 }), now: 1 });
   assert.equal(a1.outcome, "applied", a1.result);
   state = a1.state;
-  // 成功的调用：摘要已由块渲染，调用参数换成短指针，不在上下文里重复占一份
-  const keep = run(b, state, 3000, loose);
-  const call1 = keep.view.find((v) => v.toolCallId === "call1");
-  assert.match(call1.inputOverride.content, /retired compress call\] — summary kept in block b1/);
-  // 首行的范围头保留：模型照着最近的例子写新调用，例子必须始终示范正确格式
-  assert.ok(call1.inputOverride.content.startsWith("m00001–m00002\n" + "[switchman: retired compress call]"), call1.inputOverride.content);
+  // 成功的调用：摘要已由块渲染，这一轮整个退出视图——留下的调用、结果和思考只会成为摘要块之间的缝
+  const keep = run(b, state, 3000, loose).view;
+  assert.equal(keep.some((v) => v.toolCallId === "call1"), false, "已建块的调用不再进视图");
+  assert.equal(keep.some((v) => v.text.includes("tokens saved")), false, "它的结果也不再发送");
+  assert.equal(keep.some((v) => v.text === draft1), false, "写摘要的思考一并退出");
+  // 写回请求体：这一轮不再发送，结构仍然合法
+  const { cores, slots } = anthropicToCore(b);
+  const out = applyView(b, cores, slots, keep, {});
+  const flat = JSON.stringify(out.messages);
+  assert.equal(flat.includes("call1") || flat.includes("tokens saved") || flat.includes(draft1), false, "调用、结果、思考都不在请求体里");
+  assert.ok(validStructure(out.messages), "写回后的消息结构必须合法");
   // 又一次成功的调用
-  push("call2", "m00003–m00004\n" + "T".repeat(300));
+  const draft2 = "D".repeat(400) + " two";
+  push("call2", content2, draft2);
   run(b, state, 4000, loose);
   const a2 = applyCompression({ state, messages: anthropicToCore(b).cores, ranges: [{ startId: "m00003", endId: "m00004", summary: "T".repeat(300) }], config: loose, metaToolNames: new Set([COMPRESS_TOOL]), callKey: callKeyOfContent({ content: content2 }), now: 2 });
   assert.equal(a2.outcome, "applied", a2.result);
   state = a2.state;
-  const r = run(b, state, 5000, loose);
-  const old = r.view.find((v) => v.toolCallId === "call1");
-  assert.match(old.inputOverride.content, /retired compress call\] — summary kept in block b1/);
-  const newest = r.view.find((v) => v.toolCallId === "call2");
-  assert.match(newest.inputOverride.content, /retired compress call\] — summary kept in block b2/);
-  // 还没有块的最新一次调用（失败或待定）：原样保留，模型可以据此重试
+  const r = run(b, state, 5000, loose).view;
+  assert.equal(r.some((v) => v.toolCallId === "call1" || v.toolCallId === "call2"), false);
+  assert.equal(r.some((v) => v.text === draft2), false);
+  // 还没有块的最新一次调用（失败或待定）：整轮原样保留——含思考，带工具调用的 assistant 轮必须带着自己的思考——模型可以据此重试
   const pending = "m00005–m00006\n" + "P".repeat(300);
-  push("call3", pending);
-  const pendingView = run(b, state, 6000, loose).view.find((v) => v.toolCallId === "call3");
-  assert.equal(pendingView.inputOverride, undefined);
-  assert.equal(pendingView.input.content, pending);
+  const draft3 = "D".repeat(400) + " three";
+  push("call3", pending, draft3);
+  const pendingView = run(b, state, 6000, loose).view;
+  assert.equal(pendingView.find((v) => v.toolCallId === "call3").input.content, pending);
+  assert.equal(pendingView.some((v) => v.text === draft3), true, "待重试那一轮的思考留着");
+  // 这次调用被更新的一次取代（两次都没建块）：旧的一轮退出
+  push("call4", "m00007–m00008\n" + "Q".repeat(300), "D".repeat(400) + " four");
+  const after = run(b, state, 7000, loose).view;
+  assert.equal(after.some((v) => v.toolCallId === "call3" || v.text === draft3), false, "被取代的调用连思考一起退出");
+  assert.equal(after.some((v) => v.toolCallId === "call4"), true, "最新一次调用留着");
 });
 
 test("Anthropic 适配：宿主把被盖住的消息裁掉后，摘要按 ref 序号插回原位（块不会悄悄消失）", () => {
@@ -574,11 +587,11 @@ test("Anthropic 适配：宿主把被盖住的消息裁掉后，摘要按 ref �
     { role: "user", content: [{ type: "tool_result", tool_use_id: "call1", content: "[Compressed m00001–m00002 → 1 block(s), ~41 tokens saved.]" }] },
     { role: "assistant", content: "ok" },
   ]) };
-  // 正常请求：块画在它盖住的第一条消息处，调用换成短指针
+  // 正常请求：块画在它盖住的第一条消息处，已建块的 compress 轮退出视图
   const r = run(withCall, a.state, 1000, loose);
   assert.equal(r.view.some((v) => v.synthetic === "summary"), true, "块应画在视图里");
-  assert.match(r.view.find((v) => v.toolCallId === "call1").inputOverride.content, /summary kept in block b1/);
-  // 宿主把被盖住的那一轮删了：摘要仍在视图里（按 ref 序号插回原位），调用照样是短指针
+  assert.equal(r.view.some((v) => v.toolCallId === "call1"), false, "已建块的调用不进视图");
+  // 宿主把被盖住的那一轮删了：摘要仍在视图里（按 ref 序号插回原位），调用照样退出
   const trimmed = { ...withCall, messages: withCall.messages.filter((m) => !JSON.stringify(m.content).includes('"c0"')) };
   assert.equal(trimmed.messages.length, withCall.messages.length - 2);
   const t = run(trimmed, a.state, 1000, loose);
@@ -586,7 +599,7 @@ test("Anthropic 适配：宿主把被盖住的消息裁掉后，摘要按 ref �
   assert.equal(summaries.length, 1, "摘要不应消失");
   assert.equal(summaries[0].blockId, "b1");
   assert.ok(t.view.indexOf(summaries[0]) < t.view.findIndex((v) => v.contentType === "tool-result"), "摘要插在第一条工具结果之前");
-  assert.match(t.view.find((v) => v.toolCallId === "call1").inputOverride.content, /summary kept in block b1/);
+  assert.equal(t.view.some((v) => v.toolCallId === "call1"), false, "调用照样退出视图");
 });
 
 test("工具执行：compress / decompress / search_context / acp_status 串起来跑一遍", () => {

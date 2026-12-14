@@ -3,7 +3,7 @@
 
 export { ACP_DEFAULTS, resolveAcpConfig, resolveGrowthTokens, resolveMinPressureBenefit } from "./switchman.acp.config.js";
 export { initialAcpState, isAcpState, blockById, activeBlocks, coveredMessageIds, sessionKeyOf } from "./switchman.acp.state.js";
-export { processTurn, collectContent, renderSummaryText, callKeyOfContent, SUMMARY_HEADER, DECOMPRESS_MAX_CHARS } from "./switchman.acp.view.js";
+export { processTurn, collectContent, renderSummaryText, callKeyOfContent, droppedCompressTurns, SUMMARY_HEADER, DECOMPRESS_MAX_CHARS } from "./switchman.acp.view.js";
 export { applyCompression, deactivateBlock } from "./switchman.acp.apply.js";
 export { parseCompressArgs } from "./switchman.acp.parse.js";
 export { renderNudgeText, countSummaryTokens } from "./switchman.acp.nudge.js";
