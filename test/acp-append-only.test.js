@@ -145,7 +145,8 @@ test("严格前沿追加：拒绝留尾、跳空、吞并已有固定块与同�
   assert.ok(frontier1, "首阶段应有完整前沿");
   // 首条多块 user 消息（cores[0]=BLOCKED + cores[1]=m00001 同属 atom 0）整块固定，前沿从第一轮工具调用 m00002 开始
   assert.equal(frontier1.startRef, "m00002");
-  assert.equal(frontier1.endRef, "m00061");
+  // 默认保留最近 3 步（第 28~30 轮，m00056–m00061）：前沿止于第 27 轮的结果
+  assert.equal(frontier1.endRef, "m00055");
 
   // 1) 留尾被拒
   const partialTail = applyCompression({
@@ -158,28 +159,28 @@ test("严格前沿追加：拒绝留尾、跳空、吞并已有固定块与同�
     now: 1,
   });
   assert.equal(partialTail.outcome, "refused");
-  assert.match(partialTail.result, /ENTIRE frontier range m00002–m00061/);
+  assert.match(partialTail.result, /ENTIRE frontier range m00002–m00055/);
   assert.equal(state.blocks.length, 0);
 
   // 2) 跳空被拒
   const skipHead = applyCompression({
     state,
     messages: cores1,
-    ranges: [{ startId: "m00020", endId: "m00061", summary: SUMMARY }],
+    ranges: [{ startId: "m00020", endId: "m00055", summary: SUMMARY }],
     config,
     metaToolNames: META,
     callKey: "c_skip",
     now: 2,
   });
   assert.equal(skipHead.outcome, "refused");
-  assert.match(skipHead.result, /ENTIRE frontier range m00002–m00061/);
+  assert.match(skipHead.result, /ENTIRE frontier range m00002–m00055/);
 
   // 3) 同批乱序被拒
   const outOfOrder = applyCompression({
     state,
     messages: cores1,
     ranges: [
-      { startId: "m00032", endId: "m00061", summary: SUMMARY },
+      { startId: "m00032", endId: "m00055", summary: SUMMARY },
       { startId: "m00002", endId: "m00031", summary: SUMMARY },
     ],
     config,
@@ -196,7 +197,7 @@ test("严格前沿追加：拒绝留尾、跳空、吞并已有固定块与同�
     messages: cores1,
     ranges: [
       { startId: "m00002", endId: "m00040", summary: SUMMARY },
-      { startId: "m00035", endId: "m00061", summary: SUMMARY },
+      { startId: "m00035", endId: "m00055", summary: SUMMARY },
     ],
     config,
     metaToolNames: META,
@@ -223,14 +224,15 @@ test("严格前沿追加：拒绝留尾、跳空、吞并已有固定块与同�
   const body2 = zcodeBody(60, { size: 1200 });
   const { cores: cores2 } = advanceTurn(body2, ok1.state, config, { injectNudge: false });
   const frontier2 = frontierOf(cores2, ok1.state, config);
-  assert.equal(frontier2.startRef, "m00062");
-  assert.equal(frontier2.endRef, "m00121");
+  // b1 之后紧接第 28 轮（m00056）；最近 3 步（第 58~60 轮）留尾
+  assert.equal(frontier2.startRef, "m00056");
+  assert.equal(frontier2.endRef, "m00115");
 
   // 6) 试图前插/吞并已有固定块 b1（从 m00002 起）被拒
   const touchFixed = applyCompression({
     state: ok1.state,
     messages: cores2,
-    ranges: [{ startId: "m00002", endId: "m00121", summary: SUMMARY }],
+    ranges: [{ startId: "m00002", endId: "m00115", summary: SUMMARY }],
     config,
     metaToolNames: META,
     callKey: "c_touch",
@@ -244,8 +246,8 @@ test("严格前沿追加：拒绝留尾、跳空、吞并已有固定块与同�
     state: ok1.state,
     messages: cores2,
     ranges: [
-      { startId: "m00062", endId: "m00091", summary: SUMMARY + "（前段）" },
-      { startId: "m00092", endId: "m00121", summary: SUMMARY + "（后段）" },
+      { startId: "m00056", endId: "m00085", summary: SUMMARY + "（前段）" },
+      { startId: "m00086", endId: "m00115", summary: SUMMARY + "（后段）" },
     ],
     config,
     metaToolNames: META,
@@ -352,7 +354,8 @@ test("移除 Rule 3 后，历史中段用户消息不再切碎前沿（复现 se
   assert.equal(ranges.length, 1, "只能有唯一的连续前沿范围，不可被中段用户消息切两段");
   const frontier = ranges[0];
   assert.equal(frontier.startRef, "m00002");
-  assert.equal(frontier.endRef, "m00112");
+  // 中段用户消息之后的编号 +1；默认留 3 步（第 53~55 轮），前沿止于第 52 轮的结果
+  assert.equal(frontier.endRef, "m00106");
 
   const a = applyCompression({
     state,
@@ -398,7 +401,7 @@ test("强制挂起锁 + forceToolChoice 两段升级（escalate / always / off�
   d1.compressibleRanges = [fEsc];
   const txt1 = renderNudgeText(d1, { toolName: COMPRESS }).text;
   assert.match(txt1, /\[MANDATORY COMPRESSION REQUIRED\]/);
-  assert.match(txt1, /m00002–m00121/);
+  assert.match(txt1, /m00002–m00115/, "前沿止于最近 3 步之前");
 
   // 下一轮增长为 0（模型无视了），挂起锁立刻追打并升级 tool_choice
   const d2 = decideNudge({

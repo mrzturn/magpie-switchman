@@ -31,12 +31,17 @@ export const ACP_DEFAULTS = {
   tier2Trigger: 1000,
   tier3Trigger: 2000,
 
-  // 软保护区：默认关闭（0），让每次 T1 折叠覆盖「系统提示词 + 已有固定块」之后的全部可折内容，
-  // 块后不留未压缩尾巴，避免前缀缓存被中间插入的摘要块整体打穿；若需留尾可显式配大。
+  // 软保护区：三条规则都只保护结尾的连续后缀（取并集），全部为 0 时才不留尾。
+  //   preserveRecentSteps     结尾最近 N「步」不折（默认 3）：一步 = 模型一次输出所在的原子（思考 + 工具调用 + 工具结果），
+  //                            从第 N 步起点到消息末尾全部保留，夹在其中的用户消息与 system-reminder 也一并留下
+  //   preserveRecentMessages  结尾至少 N 条可见消息（默认 0）
+  //   preserveRecentTokens    从结尾往前累计到 N token 为止（默认 0）
+  // 留尾的代价：摘要块插在保护尾之前，保护尾的缓存会在每次折叠时失效一次（保留最近几步的固有开销）。
+  preserveRecentSteps: 3,
   preserveRecentMessages: 0,
   preserveRecentTokens: 0,
 
-  // 严格前沿追加：T1 折叠只能从最后一个固定块之后紧接着向尾端全量覆盖，禁止跳空、前插或局部截尾
+  // 严格前沿追加：T1 折叠只能从最后一个固定块之后紧接着全量覆盖到保护尾起点，禁止跳空、前插或局部截尾
   appendOnly: true,
   // 强制折叠时的协议级 tool_choice 策略：
   //   "escalate"（默认）首轮走强制指令（保本轮前缀缓存），若模型未执行则次轮升级协议级强锁 compress（带 400 自动熔断）
@@ -86,6 +91,7 @@ export function resolveAcpConfig(raw) {
     tiersEnabled: typeof r.tiersEnabled === "boolean" ? r.tiersEnabled : D.tiersEnabled,
     tier2Trigger: Math.round(num(r.tier2Trigger, D.tier2Trigger, 1, 1000000)),
     tier3Trigger: Math.round(num(r.tier3Trigger, D.tier3Trigger, 1, 1000000)),
+    preserveRecentSteps: Math.round(num(r.preserveRecentSteps, D.preserveRecentSteps, 0, 1000)),
     preserveRecentMessages: Math.round(num(r.preserveRecentMessages, D.preserveRecentMessages, 0, 1000)),
     preserveRecentTokens: Math.round(num(r.preserveRecentTokens, D.preserveRecentTokens, 0, 100000000)),
     appendOnly: typeof r.appendOnly === "boolean" ? r.appendOnly : D.appendOnly,

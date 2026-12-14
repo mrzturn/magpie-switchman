@@ -260,12 +260,17 @@ test("分层触发：T1 块的摘要攒够 T2 门槛且压得过 T1 可压缩量
   assert.ok(/b1/.test(text) && /b3/.test(text), "列出要蒸馏的块");
 });
 
-test("保护：默认不留尾保护（protectedRanges 为空），显式配大后仅保护尾端连续后缀、不在中段切出孤岛", () => {
+test("保护：默认保留结尾最近 3 步（关掉后不留尾），按条数/token 留尾仅保护尾端连续后缀、不在中段切出孤岛", () => {
   const rDefault = run(body(30, 200), initialAcpState(), 30000);
-  assert.deepEqual(rDefault.decision.protectedRanges, [], "默认 preserveRecentMessages=0/Tokens=0，不留未折尾巴");
+  // 默认 preserveRecentSteps=3：第 28~30 轮的调用与结果（m00055–m00060）连同其后的结尾用户消息（m00061）留下
+  assert.deepEqual(rDefault.decision.protectedRanges.map((p) => [p.startRef, p.endRef]), [["m00055", "m00061"]]);
   assert.equal(rDefault.ranges.compressible.length, 1);
   assert.equal(rDefault.ranges.compressible[0].startRef, "m00001");
-  assert.equal(rDefault.ranges.compressible[0].endRef, "m00061");
+  assert.equal(rDefault.ranges.compressible[0].endRef, "m00054", "可压缩前沿止于保护尾之前");
+
+  const rFlat = run(body(30, 200), initialAcpState(), 30000, resolveAcpConfig({ preserveRecentSteps: 0 }));
+  assert.deepEqual(rFlat.decision.protectedRanges, [], "preserveRecentSteps=0 且 Messages/Tokens=0 时，不留未折尾巴");
+  assert.equal(rFlat.ranges.compressible[0].endRef, "m00061");
 
   const tailCfg = resolveAcpConfig({ preserveRecentMessages: 3, preserveRecentTokens: 5000 });
   const rTail = run(body(30, 200), initialAcpState(), 30000, tailCfg);
@@ -287,7 +292,8 @@ test("应用：T1 全前沿折叠后视图里被盖住的消息消失、原位�
   const out = applyCompression({
     state,
     messages: cores,
-    ranges: [{ startId: "m00001", endId: "m00081", topic: "早期调研", summary: "S".repeat(400) }],
+    // 默认留最近 3 步（第 38~40 轮，m00075 起），前沿到 m00074 为止
+    ranges: [{ startId: "m00001", endId: "m00074", topic: "早期调研", summary: "S".repeat(400) }],
     config: CONFIG,
     metaToolNames: new Set([COMPRESS_TOOL]),
     callKey: "c_test",
@@ -297,14 +303,14 @@ test("应用：T1 全前沿折叠后视图里被盖住的消息消失、原位�
   assert.equal(out.blocksCreated, 1);
   assert.equal(out.blocks[0].tier, 1);
   assert.equal(out.blocks[0].blockId, "b1");
-  assert.match(out.result, /^\[Compressed m00001–m00081 → 1 block\(s\), ~[\d,]+ tokens saved\.\]$/);
+  assert.match(out.result, /^\[Compressed m00001–m00074 → 1 block\(s\), ~[\d,]+ tokens saved\.\]$/);
   const r = run(b, out.state, 60000);
   const summary = r.view.find((v) => v.synthetic === "summary");
   assert.ok(summary, "视图里有摘要消息");
   assert.ok(summary.text.startsWith(SUMMARY_HEADER + " — 早期调研\n"));
-  // 摘要位于第一条被盖住的消息处：它之前只有首条用户消息，块后无遗留原文
+  // 摘要位于第一条被盖住的消息处：它之前只有首条用户消息，其后是受保护的最近 3 步
   assert.equal(r.view.indexOf(summary), 1);
-  for (const v of r.view) if (v.tag) assert.ok(refNumberOf(v.tag) > 81, "被盖住的消息不应可见");
+  for (const v of r.view) if (v.tag) assert.ok(refNumberOf(v.tag) > 74, "被盖住的消息不应可见");
   assert.equal(out.state.nudge.lastNudgeShownTokens, 0, "压缩成功后 nudge 锚点重置");
   assert.equal(out.state.nudge.pendingTier, null, "压缩成功后清除强制挂起锁");
   assert.equal(out.state.nudge.pendingAttempts, 0);

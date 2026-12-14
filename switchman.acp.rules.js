@@ -9,7 +9,7 @@ export const LANGUAGE_PRESERVATION_RULE =
 export const COMPRESS_PHILOSOPHY = `Compression Philosophy:
 - All compression serves the primary task, but be frugal and cache-friendly.
 - Context capacity is precious. Save context by compressing into append-only summary blocks when triggered, not by avoiding tools.
-- Never fold partially or out of order. When compression triggers, fold the ENTIRE listed frontier range (all content after the system prompt and existing fixed blocks) into ONE appended block so existing fixed blocks remain byte-immutable and prompt cache stays intact.
+- Never fold partially or out of order. When compression triggers, fold the ENTIRE listed frontier range (all content after the system prompt and existing fixed blocks, up to the preserved recent steps) into ONE appended block so existing fixed blocks remain byte-immutable and prompt cache stays intact.
 - Work from self-contained summaries, not raw tool outputs. Preserve exact file paths, code lines, decisions, constraints, and Open objectives in the summary so you can resume work immediately without re-reading.`;
 
 export const HOW_TO_COMPRESS_RULES = `HOW TO COMPRESS

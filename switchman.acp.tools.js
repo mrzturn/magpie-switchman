@@ -66,14 +66,14 @@ export function hasSummaryTools(body, protocol) {
 }
 
 const COMPRESS_CONTENT_DESCRIPTION =
-  "ONE plain string holding the FULL append-only frontier range to compress — start with its 'm00013–m00151 optional topic' header line followed by the self-contained summary markdown. Must cover ALL uncompressed content after the system prompt and existing fixed blocks (no gaps, no partial ranges, no leftover tail).";
+  "ONE plain string holding the FULL append-only frontier range to compress — start with its 'm00013–m00151 optional topic' header line followed by the self-contained summary markdown. Must cover the ENTIRE listed frontier range without gaps or partial ranges; the preserved recent steps after it stay unfolded.";
 
 /** MCP 工具定义（inputSchema 是标准 JSON Schema） */
 export const ACP_TOOLS = [
   {
     name: "compress",
     description:
-      "Append-only full-frontier compression: replace ALL uncompressed conversation content after the system prompt and existing fixed blocks with ONE self-contained summary block. content = ONE plain string starting with 'mNNNNN–mNNNNN optional topic' followed by the summary. Partial or out-of-order ranges are rejected to protect prompt cache. Execute immediately when a mandatory compression directive appears.",
+      "Append-only full-frontier compression: replace the ENTIRE listed frontier range — all uncompressed conversation content after the system prompt and existing fixed blocks, except the preserved recent steps — with ONE self-contained summary block. content = ONE plain string starting with 'mNNNNN–mNNNNN optional topic' followed by the summary. Partial or out-of-order ranges are rejected to protect prompt cache. Execute immediately when a mandatory compression directive appears.",
     inputSchema: {
       type: "object",
       properties: { content: { type: "string", description: COMPRESS_CONTENT_DESCRIPTION } },
@@ -120,8 +120,8 @@ for (const tool of ACP_TOOLS) tool.annotations = { ...ACP_ANNOTATIONS };
 
 export const WHEN_NOT_TO_COMPRESS = `WHEN TO COMPRESS AND WHEN NOT TO COMPRESS
 Prompt cache hits depend on keeping the prefix ([system prompt] + [pinned start] + [existing fixed summary blocks]) byte-immutable and strictly appending new summary blocks at the frontier:
-- NEVER ignore, defer, or partially execute a \`[MANDATORY COMPRESSION REQUIRED]\` or \`[EMERGENCY]\` directive. When the gateway triggers compression, IMMEDIATELY pause other tool calls for that turn and call \`compress\` as your SOLE tool call covering the ENTIRE listed frontier range (\`frontierStart–frontierEnd\`) from right after the last fixed block to the end.
-- NEVER fold partially, skip ahead, or insert a summary block before existing content: leaving uncompressed messages after a new block invalidates the entire trailing prompt cache, and the gateway will reject non-frontier or partial ranges.
+- NEVER ignore, defer, or partially execute a \`[MANDATORY COMPRESSION REQUIRED]\` or \`[EMERGENCY]\` directive. When the gateway triggers compression, IMMEDIATELY pause other tool calls for that turn and call \`compress\` as your SOLE tool call covering the ENTIRE listed frontier range (\`frontierStart–frontierEnd\`) from right after the last fixed block up to the preserved recent steps.
+- NEVER fold partially, skip ahead, or insert a summary block before existing content: leaving part of the listed frontier uncompressed after a new block invalidates the trailing prompt cache without saving anything, and the gateway will reject non-frontier or partial ranges.
 - Outside a mandatory trigger, do NOT proactively compress small slices or compress "to tidy up" mid-task. Every compression pays a one-time cache write for the new summary block, so wait for the gateway's trigger unless the user explicitly asks to compress now.
 - Write every summary to be self-contained (exact file paths with line numbers, code lines, decisions, constraints, and \`Open objectives:\`) so you can resume the active step immediately on the very next turn after \`compress\` returns.`;
 
@@ -145,7 +145,7 @@ export function buildCompressSystemPrompt(names) {
   const n = (k) => names[k] || k;
   const tools = `TOOLS
 You have four context-management tools:
-- ${n("compress")} — Append-only full-frontier compression: replace ALL uncompressed content after the system prompt and existing fixed blocks with ONE self-contained summary block. Format: content = "m00013–m00151 Optional topic\\nsummary…" (one header line 'mNNNNN–mNNNNN optional topic' followed by markdown summary). Partial or out-of-order ranges are rejected to protect prompt cache; wait for the gateway's mandatory trigger and cover the entire listed frontier in one block. For T2/T3 distillation when triggered, pass 'b1–b4 optional topic' to merge consecutive fixed blocks one tier up.
+- ${n("compress")} — Append-only full-frontier compression: replace the ENTIRE listed frontier range after the system prompt and existing fixed blocks (the preserved recent steps excepted) with ONE self-contained summary block. Format: content = "m00013–m00151 Optional topic\\nsummary…" (one header line 'mNNNNN–mNNNNN optional topic' followed by markdown summary). Partial or out-of-order ranges are rejected to protect prompt cache; wait for the gateway's mandatory trigger and cover the entire listed frontier in one block. For T2/T3 distillation when triggered, pass 'b1–b4 optional topic' to merge consecutive fixed blocks one tier up.
 - ${n("decompress")} — Restore a previously compressed block's content as the tool result (read-only). Example: ${n("decompress")}({ blockId: "b5" }) or ${n("decompress")}({ startId: "m00150", endId: "m00160" }).
 - ${n("search_context")} — Search stored compressed-block summaries and folded-away originals by keyword — NOT your currently visible messages. Use BEFORE decompressing to find the right block. Example: ${n("search_context")}({ query: "auth token refresh" }).
 - ${n("acp_status")} — Context status with the current append-only frontier range. No args = overview + frontier. Use to resolve current refs after an unknown-ref failure.

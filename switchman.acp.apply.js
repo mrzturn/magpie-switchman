@@ -146,7 +146,7 @@ export function applyCompression(input) {
     const missing = missingFrontierSpan(messages, state, atomIds, frontier, coveredFrontierAtoms);
     if (missing) {
       const msg =
-        `Append-only folding requires compressing the ENTIRE frontier range ${frontier.startRef}–${frontier.endRef} without gaps or leftover tail (uncovered: ${missing}). ` +
+        `Append-only folding requires compressing the ENTIRE frontier range ${frontier.startRef}–${frontier.endRef} without gaps or partial ranges (uncovered: ${missing}). ` +
         `Compress the full range ${frontier.startRef}–${frontier.endRef} in one call.`;
       return {
         outcome: "refused",

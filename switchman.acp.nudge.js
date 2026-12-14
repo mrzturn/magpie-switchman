@@ -28,7 +28,7 @@ const DEFAULT_T3_GUIDANCE =
 // 每次调用 compress 都会让提供方的前缀缓存从折叠点起作废、把剩余历史重新计费一次，
 // 所以所有范围必须并进一次调用。这条提醒是静态的一行，不随范围数展开。
 export const ONE_CALL_HINT =
-  "MANDATORY APPEND-ONLY FOLD — ONE call, ONE string: call `compress` NOW as your ONLY tool call for this turn, covering the ENTIRE listed frontier range without gaps or leftover tail. Partial or skipped ranges will be rejected by the gateway.";
+  "MANDATORY APPEND-ONLY FOLD — ONE call, ONE string: call `compress` NOW as your ONLY tool call for this turn, covering the ENTIRE listed frontier range without gaps or partial ranges. Partial or skipped ranges will be rejected by the gateway.";
 // Anthropic 形态的请求容易让模型把摘要写成 <analysis>/<summary> 回复正文——那样没有工具调用，
 // 这一轮就结束了，会话停在原地。这条点名失败形态和要求的形状。
 const ANTHROPIC_LANE_NOTE =
@@ -384,7 +384,7 @@ export function renderNudgeText(decision, options) {
   const directive = exactRange
     ? `REQUIRED ACTION THIS TURN:\n` +
       `1. STOP all other tool calls, file edits, and normal replies for this turn.\n` +
-      `2. Call \`${toolName}\` NOW as your SOLE tool call, covering the ENTIRE append-only frontier range \`${exactRange}\` (all content after the system prompt and existing fixed blocks — NO gaps, NO partial range, NO leftover tail).\n` +
+      `2. Call \`${toolName}\` NOW as your SOLE tool call, covering the ENTIRE append-only frontier range \`${exactRange}\` (all content after the system prompt and existing fixed blocks, up to the preserved recent steps — NO gaps, NO partial range; the preserved steps after it stay unfolded).\n` +
       `3. Exact call shape: ${toolName}({ content: "${exactRange} <short topic>\\n<self-contained summary markdown>" })\n` +
       `4. Partial or skipped ranges will be REJECTED. Once \`${toolName}\` succeeds, immediately resume the task from the summary.`
     : say(ONE_CALL_HINT);

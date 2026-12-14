@@ -9,8 +9,9 @@ import { assertStillValid } from "./structure.js";
 
 const LIMIT = 500000;
 const COMPRESS = "mcp__plugin_switchman_switchman-zcode__compress";
-const CONFIG = resolveAcpConfig({ preserveRecentMessages: 1, preserveRecentTokens: 0, appendOnly: false });
-const APPEND_CONFIG = resolveAcpConfig({});
+// 两套配置都关掉按步留尾（preserveRecentSteps: 0）：本文件的小夹具专测不透明原子，留尾行为见 acp-preserve-steps.test.js
+const CONFIG = resolveAcpConfig({ preserveRecentMessages: 1, preserveRecentTokens: 0, preserveRecentSteps: 0, appendOnly: false });
+const APPEND_CONFIG = resolveAcpConfig({ preserveRecentSteps: 0 });
 const TURNS = 12;
 const script = [{ user: "q" }];
 for (let i = 0; i < TURNS; i++) script.push({ tool: "Bash", input: { command: "echo " + i }, result: toolText(400, "t" + i) });
@@ -132,7 +133,7 @@ for (const protocol of Object.keys(OPAQUE)) {
     });
   }
 
-  test(`${protocol}：默认 appendOnly 全前沿折叠跳过不透明原子并覆盖到尾端`, () => {
+  test(`${protocol}：appendOnly 全前沿折叠跳过不透明原子并覆盖到尾端（不留尾时）`, () => {
     const body = decorated();
     // chat 的不透明内容在用户图片消息上，第 0 轮工具往返及其 reasoning_content 本身可折；
     // 其余三协议第 0 轮工具往返带不透明载荷（图片/签名），被原位保留，前沿从第 1 轮开始。

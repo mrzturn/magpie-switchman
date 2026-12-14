@@ -142,7 +142,7 @@ magpie 先跑 Bun 钩子、再跑同步中间件。两边调用**同一个纯函
 
 ### 结构与安全
 
-- **前沿追加与缓存保护**：默认启用 `appendOnly: true`（且 `preserveRecentMessages: 0` / `preserveRecentTokens: 0`），每次 T1 折叠必须严格追加在「系统提示 + 固定前缀 + 已有固定块」之后、并覆盖其后的**全部**可压缩前沿——拒绝跳空、拒绝前插、拒绝在块后留下未压缩尾巴，确保已有前缀逐字节不变、Prompt Cache 不失效。
+- **前沿追加与缓存保护**：默认启用 `appendOnly: true` 并以 `preserveRecentSteps: 3` 保留结尾最近 3 步（一步 = 模型的一次输出：思考 + 工具调用 + 工具结果，其间的用户消息一并留下），每次 T1 折叠必须严格追加在「系统提示 + 固定前缀 + 已有固定块」之后、并覆盖其后直到保护尾起点的**全部**可压缩前沿——拒绝跳空、拒绝前插、拒绝在保护尾之前留下未压缩内容，确保已有前缀逐字节不变；保护尾本身的前缀缓存会在每次折叠时失效一次（保留最近几步的固有开销，配 `preserveRecentSteps: 0` 可关）。
 - **强制追打与协议级升级**：触发压缩后进入挂起锁（`pendingTier`），首轮仅注入 `[MANDATORY COMPRESSION REQUIRED]` 指令而不改 `tool_choice` 以保本轮缓存命中；若模型未执行，次轮起立即每轮追打 `[MANDATORY COMPRESSION OVERDUE]` 并按 `forceToolChoice: "escalate"` 升级协议级强制调用 `compress`（Anthropic 开启 `thinking` 时自动跳过避免 400；其它不支持的上游遇到重试时自动熔断回退）。
 - **摘要模式关闭原地 CCR**：`ccrInSummaries` 默认为 `false`（且同步中间件对含摘要工具的请求直接旁路），避免工具结果离开新鲜区时反复原地改写消息体打穿 Prompt Cache。
 - **原子**：工具调用与它的结果、推理块与它后面的正文，永远一起折或一起留。范围会先向外扩到原子边界；含图片、签名或受保护首条消息的不可折原子会原位保留，前沿自动跨过它们。
@@ -247,7 +247,7 @@ Switchman 的折叠策略直接取自 bili 的 acp-kernel（`kernel/src`）：
 
 - **确定性占位符**（bili 的 CCR）：桩写明种类、大小、ref、命令，保留首尾几行；
 - **到达即存**（`ccr.minToolTokens`）：大工具结果离开保留区就折，对应 `hugeToolTokens`；
-- **只缩工具结果、不动配对的调用**；**固定最近几条消息**（`preserveRecentMessages` / `preserveRecentTokens`）；**超长用户消息才折**（`TURN_ANCHOR_MAX_TOKENS = 8000`）；
+- **只缩工具结果、不动配对的调用**；**固定最近几步**（`preserveRecentSteps` 按模型输出的步数留尾，默认 3；`preserveRecentMessages` / `preserveRecentTokens` 按条数、token 留尾，默认 0）；**超长用户消息才折**（`TURN_ANCHOR_MAX_TOKENS = 8000`）；
 - **紧急安全阀**：常规规则压不住时才动正文；
 
 - **模型自写摘要与分层蒸馏**（`compress` 与 T1 / T2 / T3）：触发阈值、决策顺序、戳记规则、四段规则文本都照搬 acp-kernel；

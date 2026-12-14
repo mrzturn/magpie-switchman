@@ -8,7 +8,8 @@ import { assertStillValid } from "./structure.js";
 
 const LIMIT = 500000;
 const COMPRESS = "mcp__plugin_switchman_switchman-zcode__compress";
-const CONFIG = resolveAcpConfig({});
+// 本文件专测折叠后的结构：关掉按步留尾（preserveRecentSteps: 0）以保持「前 10 轮满前沿压成 b1」的夹具；留尾行为见 acp.test.js / acp-preserve-steps.test.js
+const CONFIG = resolveAcpConfig({ preserveRecentSteps: 0 });
 const FOLDED_TURNS = 10; // 前 10 轮工具往返（20 条核心消息）在前沿处压成块 b1，随后再追加新对话
 const TURNS = 12;
 const script = [{ user: "first user task" }];
