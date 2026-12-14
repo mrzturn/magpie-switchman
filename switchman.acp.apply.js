@@ -14,10 +14,11 @@
 //   - 不可折的原子与受保护的原子是硬边界：在范围开头的跳过，在中间的把范围截断到它之前。
 
 import { allocateBlockId, blockById, activeBlocks, coveredMessageIds } from "./switchman.acp.state.js";
-import { refToIndex, blockRefToIndex, indexToRef } from "./switchman.acp.refs.js";
+import { refToIndex, blockRefToIndex, indexToRef, BLOCKED_REF } from "./switchman.acp.refs.js";
 import { computeAtomIds, atomBounds, snapToAtoms } from "./switchman.acp.atoms.js";
 import { computeProtection } from "./switchman.acp.protect.js";
-import { countMessageTokens, numericRefOf, isSynthetic, isUnfoldableCore } from "./switchman.acp.message.js";
+import { computeFrontierRange } from "./switchman.acp.recommend.js";
+import { countMessageTokens, numericRefOf, refOf, isSynthetic, isUnfoldableCore } from "./switchman.acp.message.js";
 import { countSummaryTokens } from "./switchman.acp.nudge.js";
 import { isRetiredPointer } from "./switchman.acp.parse.js";
 
@@ -33,14 +34,34 @@ export function orderedRefPair(a, b) {
   return byRefNumber(a, b) <= 0 ? [a, b] : [b, a];
 }
 
-/** 一条消息是否在结构上不允许折叠（原子层面：原子里有任一条不可折，整个原子都不可折） */
-function atomUnfoldable(messages, atomIds, atom, metaToolNames) {
+/** 一条消息是否在结构上不允许折叠（原子层面：原子里有任一条不可折或 BLOCKED，整个原子都不可折） */
+function atomUnfoldable(messages, state, atomIds, atom, metaToolNames) {
   for (let i = 0; i < messages.length; i++) {
     if (atomIds[i] !== atom) continue;
     const m = messages[i];
-    if (m && !isSynthetic(m) && isUnfoldableCore(m, metaToolNames)) return true;
+    if (m && !isSynthetic(m) && (isUnfoldableCore(m, metaToolNames) || refOf(state, m) === BLOCKED_REF)) return true;
   }
   return false;
+}
+
+/** 找出 frontier 里未被本批 T1 覆盖到的首尾 ref，用于给出精确可操作的报错 */
+function missingFrontierSpan(messages, state, atomIds, frontier, coveredAtoms) {
+  const missing = new Set();
+  for (let i = 0; i < frontier.foldableAtoms.length; i++) {
+    const a = frontier.foldableAtoms[i];
+    if (!coveredAtoms.has(a)) missing.add(a);
+  }
+  if (missing.size === 0) return null;
+  let first = null;
+  let last = null;
+  for (let i = frontier.startIndex; i <= frontier.endIndex; i++) {
+    if (!missing.has(atomIds[i])) continue;
+    const ref = numericRefOf(state, messages[i]);
+    if (!ref) continue;
+    if (!first) first = ref;
+    last = ref;
+  }
+  return first ? (first === last ? first : first + "–" + last) : null;
 }
 
 /** 块的覆盖范围在当前消息列表里的首尾下标（消息都不在本次请求里时返回 null） */
@@ -69,26 +90,41 @@ export function applyCompression(input) {
   const atomIds = computeAtomIds(messages);
   const bounds = atomBounds(atomIds);
   const protection = computeProtection(messages, state, config, atomIds);
+  const appendOnly = config.appendOnly !== false;
+  // 严格前沿追加模式：在应用任何范围前锁定当前唯一合法的前沿区间（系统提示词 + 固定前缀 + 已有固定块之后的全部可折内容）
+  const frontier = appendOnly ? computeFrontierRange(messages, original, config, { atomIds, protection, metaToolNames }) : null;
   const indexById = new Map();
   for (let i = 0; i < messages.length; i++) indexById.set(messages[i].id, i);
 
   const errors = [];
   const created = [];
   const perRange = [];
+  const coveredFrontierAtoms = new Set();
+  let hadT1Spec = false;
+  let prevT1EndIndex = -1;
   let directChars = 0;
   let consumedAny = false;
 
   for (let r = 0; r < input.ranges.length; r++) {
     const spec = input.ranges[r];
+    const isBlockSpec = blockRefToIndex(spec.startId) !== null || blockRefToIndex(spec.endId) !== null;
+    if (!isBlockSpec) hadT1Spec = true;
     try {
-      const out = applySingleRange({ spec, state, messages, config, metaToolNames, callKey, now, atomIds, bounds, protection, indexById });
+      const out = applySingleRange({ spec, state, messages, config, metaToolNames, callKey, now, atomIds, bounds, protection, indexById, appendOnly, frontier });
       if (out.error) {
         errors.push(out.error);
         perRange.push({ startId: spec.startId, endId: spec.endId, error: out.error });
+      } else if (appendOnly && !isBlockSpec && prevT1EndIndex >= 0 && out.span.startIndex <= prevT1EndIndex) {
+        const msg = `Range ${spec.startId}–${spec.endId} is out of order or overlaps an earlier range in this batch. Append-only folding requires strictly sequential ranges covering ${frontier.startRef}–${frontier.endRef}.`;
+        return { outcome: "refused", blocksCreated: 0, ranges: perRange, result: "No blocks created.\nErrors:\n- " + msg };
       } else {
         created.push(out.block);
         directChars += out.directChars;
         consumedAny = consumedAny || out.consumed;
+        if (!isBlockSpec && out.collectedAtoms) {
+          for (const a of out.collectedAtoms) coveredFrontierAtoms.add(a);
+          prevT1EndIndex = Math.max(prevT1EndIndex, out.span.endIndex);
+        }
         perRange.push({
           startRef: out.block.startRef,
           endRef: out.block.endRef,
@@ -102,6 +138,22 @@ export function applyCompression(input) {
       const msg = "Range " + spec.startId + "–" + spec.endId + " failed: " + String(e && e.message ? e.message : e);
       errors.push(msg);
       perRange.push({ startId: spec.startId, endId: spec.endId, error: msg });
+    }
+  }
+
+  // 严格前沿追加硬校验：本批 T1 折叠必须原子性地覆盖前沿全量（无前插、无跳空、无留尾）
+  if (appendOnly && hadT1Spec && created.length > 0 && frontier) {
+    const missing = missingFrontierSpan(messages, state, atomIds, frontier, coveredFrontierAtoms);
+    if (missing) {
+      const msg =
+        `Append-only folding requires compressing the ENTIRE frontier range ${frontier.startRef}–${frontier.endRef} without gaps or leftover tail (uncovered: ${missing}). ` +
+        `Compress the full range ${frontier.startRef}–${frontier.endRef} in one call.`;
+      return {
+        outcome: "refused",
+        blocksCreated: 0,
+        ranges: perRange,
+        result: "No blocks created.\nErrors:\n- " + msg,
+      };
     }
   }
 
@@ -126,7 +178,7 @@ export function applyCompression(input) {
     };
   }
 
-  // 成功：压缩基线重置，增长从压缩后的水位重新起算
+  // 成功：清除强制挂起锁并重置压缩基线，增长从压缩后的水位重新起算
   state.stats.compressionCount += created.length;
   let savedTotal = 0;
   for (let i = 0; i < created.length; i++) savedTotal += created[i].compressedTokens - created[i].summaryTokens;
@@ -134,6 +186,9 @@ export function applyCompression(input) {
   state.nudge.lastPerMessageNudgeTokens = 0;
   state.nudge.lastNudgeShownTokens = 0;
   state.nudge.lastShownByTier = {};
+  state.nudge.pendingTier = null;
+  state.nudge.pendingAttempts = 0;
+  if (state.meta) delete state.meta.pendingForcedToolChoice;
 
   const listed = created.slice(0, LISTED_RANGES).map((b) => b.startRef + "–" + b.endRef).join(", ");
   const more = created.length > LISTED_RANGES ? ` (+${created.length - LISTED_RANGES} more)` : "";
@@ -144,7 +199,7 @@ export function applyCompression(input) {
 }
 
 function applySingleRange(ctx) {
-  const { spec, state, messages, config, metaToolNames, callKey, now, atomIds, bounds, protection, indexById } = ctx;
+  const { spec, state, messages, config, metaToolNames, callKey, now, atomIds, bounds, protection, indexById, appendOnly, frontier } = ctx;
   const summary = (spec.summary || "").trim();
   const topic = (spec.topic || "").trim();
   if (summary.length < config.minSummaryLength) {
@@ -230,17 +285,18 @@ function applySingleRange(ctx) {
   const covered = coveredMessageIds(state);
   const members = []; // 新折进去的可见消息
   const nested = new Map(); // 完全落在范围内的活动块
+  const collectedAtoms = [];
   let truncated = false;
   for (let i = span.startIndex; i <= span.endIndex; ) {
     const atom = atomIds[i];
     const aStart = bounds.start[i];
     const aEnd = bounds.end[i];
-    const unfoldable = atomUnfoldable(messages, atomIds, atom, metaToolNames);
+    const unfoldable = atomUnfoldable(messages, state, atomIds, atom, metaToolNames);
     const isProtected = protection.atomProtected[atom];
     if (unfoldable || isProtected) {
-      // 块蒸馏（b…–b…）跨过的多个块之间天然夹着历次 compress 等元工具调用（不可折原子）；
-      // 保留它们在原位而不在此截断，否则后续块永远无法并入 T2/T3 蒸馏。
-      if (startIsBlock && endIsBlock && unfoldable && !isProtected) {
+      // 不可折原子（图片/不透明内容、历史 compress 元调用、固定首段）在块蒸馏或前沿追加模式中原位跳过不截断，
+      // 避免中间夹杂的一张图片或失败元调用把后续几十轮可折历史抛下；保护区（只在尾端）仍作为硬边界截断。
+      if (unfoldable && !isProtected && ((startIsBlock && endIsBlock) || appendOnly)) {
         i = aEnd + 1;
         continue;
       }
@@ -255,6 +311,20 @@ function applySingleRange(ctx) {
       notes.push(`Range truncated before ${firstRef || "protected content"}: it is protected or cannot be folded. Fold that part in a separate call if it is still listed.`);
       break;
     }
+    // 严格前沿追加模式下的 T1（消息边界）禁止触碰、前插或重折任何位于 frontierMinIndex 之前的已有固定块区间
+    if (appendOnly && !startIsBlock && !endIsBlock) {
+      if (!frontier) {
+        return { error: `Nothing foldable after the current fixed blocks for ${spec.startId}–${spec.endId}.` };
+      }
+      if (aStart < frontier.frontierMinIndex) {
+        return {
+          error:
+            `Range ${spec.startId}–${spec.endId} overlaps or precedes existing fixed block(s). ` +
+            `Append-only folding must start at ${frontier.startRef} and cover the full frontier ${frontier.startRef}–${frontier.endRef}.`,
+        };
+      }
+    }
+    let atomAdded = false;
     for (let j = aStart; j <= aEnd; j++) {
       const m = messages[j];
       if (!m || isSynthetic(m)) continue;
@@ -273,7 +343,9 @@ function applySingleRange(ctx) {
         continue;
       }
       members.push(m);
+      atomAdded = true;
     }
+    if (atomAdded) collectedAtoms.push(atom);
     i = aEnd + 1;
   }
 
@@ -352,6 +424,7 @@ function applySingleRange(ctx) {
     consumed: consumed.length > 0,
     notes,
     span,
+    collectedAtoms,
   };
 }
 

@@ -179,6 +179,11 @@ export function googleApplyView(body, cores, slots, view, extra) {
       out[key] = sys;
     }
   }
+  if (extra && typeof extra.forceToolName === "string" && extra.forceToolName !== "") {
+    out.toolConfig = Object.assign({}, out.toolConfig, {
+      functionCallingConfig: { mode: "ANY", allowedFunctionNames: [extra.forceToolName] },
+    });
+  }
   return out;
 }
 

@@ -170,7 +170,8 @@ test("触发：增长 ≥ 22500 且 T1 ≥ 50000 → 发 T1 nudge，并盖戳", 
   assert.equal(r.view[r.view.length - 1].synthetic, "nudge");
   const text = renderNudgeText(r.decision, { toolName: COMPRESS_TOOL, protocol: "anthropic" }).text;
   assert.ok(text.includes(COMPRESS_TOOL), "nudge 里写的是工具的真实名字");
-  assert.ok(/Compressible ranges/.test(text), "nudge 里列出可压缩范围");
+  assert.ok(/MANDATORY COMPRESSION REQUIRED/.test(text), "nudge 是强制总结指令");
+  assert.ok(/m00001–m00121/.test(text), "nudge 里写明唯一必折前沿范围");
   assert.ok(text.includes("22.5K"), "nudge 里写明增长门");
 });
 
@@ -180,16 +181,33 @@ test("触发：冷启动——上下文已用到 45% 且某层可压缩量达到
   assert.equal(r.decision.tier, 1);
 });
 
-test("触发：nudge 发出后增长从上次 nudge 的水位重新起算；上下文回落时锚点跟着下移", () => {
+test("触发：强制挂起锁——发出 nudge 后未折叠则次轮立即追打并升级 tool_choice；清锁后按新锚点与水谷计增长", () => {
   const state = initialAcpState();
   const b = body(60, 1500);
   run(b, state, 80000);
-  assert.equal(run(b, state, 102500).decision.shouldInject, true);
-  assert.equal(run(b, state, 110000).decision.shouldInject, false, "距上次 nudge 只增长了 7500");
+  const first = run(b, state, 102500);
+  assert.equal(first.decision.shouldInject, true);
+  assert.equal(first.decision.overdue, false);
+  assert.equal(first.decision.attempts, 1);
+  assert.equal(first.decision.forceToolChoice, false, "escalate 首轮不改 tool_choice 保本轮缓存");
+  assert.equal(state.nudge.pendingTier, 1);
+  // 模型未折叠：即使增长不到 22.5K，次轮必须立刻强制追打并升级协议级 tool_choice
+  const retry = run(b, state, 105000);
+  assert.equal(retry.decision.shouldInject, true, "挂起未折时下一轮立即追打");
+  assert.equal(retry.decision.overdue, true);
+  assert.equal(retry.decision.attempts, 2);
+  assert.equal(retry.decision.forceToolChoice, true, "次轮违抗后升级 tool_choice");
+  // 若清空挂起锁（如手工重置或压缩完成），则恢复按增长门与水谷下移计增长
+  state.nudge.pendingTier = null;
+  state.nudge.pendingAttempts = 0;
+  state.nudge.lastNudgeShownTokens = 102500;
+  assert.equal(run(b, state, 110000).decision.shouldInject, false, "清锁后距上次 nudge 只增长了 7500");
   const again = run(b, state, 125000);
   assert.equal(again.decision.growthSinceReference, 22500);
   assert.equal(again.decision.shouldInject, true, "增长重新达到 22500");
-  // 上下文回落（比如别的折叠生效）：锚点落到新的水谷，而不是钉在高位
+  // 上下文回落（比如别的折叠生效）：清锁后锚点落到新的水谷，而不是钉在高位
+  state.nudge.pendingTier = null;
+  state.nudge.pendingAttempts = 0;
   run(b, state, 90000);
   assert.equal(state.nudge.lastNudgeShownTokens, 90000);
   assert.equal(run(b, state, 112500).decision.growthSinceReference, 22500);
@@ -242,25 +260,34 @@ test("分层触发：T1 块的摘要攒够 T2 门槛且压得过 T1 可压缩量
   assert.ok(/b1/.test(text) && /b3/.test(text), "列出要蒸馏的块");
 });
 
-test("保护：结尾至少 3 条消息、累计 5000 token、最后一个用户回合都不折", () => {
-  const r = run(body(30, 200), initialAcpState(), 30000);
-  const protectedRanges = r.decision.protectedRanges;
-  assert.ok(protectedRanges.length >= 1);
-  assert.equal(protectedRanges[protectedRanges.length - 1].endRef, "m00061", "结尾的用户消息（第 61 号）受保护");
-  for (const c of r.ranges.compressible) {
+test("保护：默认不留尾保护（protectedRanges 为空），显式配大后仅保护尾端连续后缀、不在中段切出孤岛", () => {
+  const rDefault = run(body(30, 200), initialAcpState(), 30000);
+  assert.deepEqual(rDefault.decision.protectedRanges, [], "默认 preserveRecentMessages=0/Tokens=0，不留未折尾巴");
+  assert.equal(rDefault.ranges.compressible.length, 1);
+  assert.equal(rDefault.ranges.compressible[0].startRef, "m00001");
+  assert.equal(rDefault.ranges.compressible[0].endRef, "m00061");
+
+  const tailCfg = resolveAcpConfig({ preserveRecentMessages: 3, preserveRecentTokens: 5000 });
+  const rTail = run(body(30, 200), initialAcpState(), 30000, tailCfg);
+  const protectedRanges = rTail.decision.protectedRanges;
+  assert.equal(protectedRanges.length, 1, "只保护末尾连续后缀");
+  assert.equal(protectedRanges[0].endRef, "m00061", "结尾的用户消息（第 61 号）受保护");
+  for (const c of rTail.ranges.compressible) {
     for (const p of protectedRanges) assert.ok(c.endIndex < p.startIndex, "可压缩范围不应与受保护范围重叠");
   }
 });
 
-test("应用：T1 折叠后视图里被盖住的消息消失、原位出现摘要，回执给出节省量", () => {
+test("应用：T1 全前沿折叠后视图里被盖住的消息消失、原位出现摘要，回执给出节省量并清挂起锁", () => {
   const state = initialAcpState();
   const b = body(40, 1200);
   const { cores } = anthropicToCore(b);
   run(b, state, 100000);
+  state.nudge.pendingTier = 1;
+  state.nudge.pendingAttempts = 2;
   const out = applyCompression({
     state,
     messages: cores,
-    ranges: [{ startId: "m00001", endId: "m00020", topic: "早期调研", summary: "S".repeat(400) }],
+    ranges: [{ startId: "m00001", endId: "m00081", topic: "早期调研", summary: "S".repeat(400) }],
     config: CONFIG,
     metaToolNames: new Set([COMPRESS_TOOL]),
     callKey: "c_test",
@@ -270,45 +297,47 @@ test("应用：T1 折叠后视图里被盖住的消息消失、原位出现摘�
   assert.equal(out.blocksCreated, 1);
   assert.equal(out.blocks[0].tier, 1);
   assert.equal(out.blocks[0].blockId, "b1");
-  assert.match(out.result, /^\[Compressed m00001–m00020 → 1 block\(s\), ~[\d,]+ tokens saved\.\]$/);
+  assert.match(out.result, /^\[Compressed m00001–m00081 → 1 block\(s\), ~[\d,]+ tokens saved\.\]$/);
   const r = run(b, out.state, 60000);
   const summary = r.view.find((v) => v.synthetic === "summary");
   assert.ok(summary, "视图里有摘要消息");
   assert.ok(summary.text.startsWith(SUMMARY_HEADER + " — 早期调研\n"));
-  // 摘要位于第一条被盖住的消息处：它之前只有首条用户消息
+  // 摘要位于第一条被盖住的消息处：它之前只有首条用户消息，块后无遗留原文
   assert.equal(r.view.indexOf(summary), 1);
-  for (const v of r.view) if (v.tag) assert.ok(refNumberOf(v.tag) > 20, "被盖住的消息不应可见");
+  for (const v of r.view) if (v.tag) assert.ok(refNumberOf(v.tag) > 81, "被盖住的消息不应可见");
   assert.equal(out.state.nudge.lastNudgeShownTokens, 0, "压缩成功后 nudge 锚点重置");
+  assert.equal(out.state.nudge.pendingTier, null, "压缩成功后清除强制挂起锁");
+  assert.equal(out.state.nudge.pendingAttempts, 0);
 });
 
 test("应用：原文总量不到 minCompressRange 被拒，且状态原样不动", () => {
   const state = initialAcpState();
-  const b = body(60, 20);
+  const b = body(10, 20);
   const { cores } = anthropicToCore(b);
-  // 整段对话都很小：关掉软保护，只留硬门槛
-  const cfg = resolveAcpConfig({ preserveRecentMessages: 1, preserveRecentTokens: 0 });
-  run(b, state, 60000, cfg);
+  // 整段对话都很小（不到 5000 字符），覆盖完整前沿仍触发 minCompressRange 拒绝
+  run(b, state, 60000, CONFIG);
   const before = JSON.stringify(state);
-  const out = applyCompression({ state, messages: cores, ranges: [{ startId: "m00001", endId: "m00010", summary: "S".repeat(200) }], config: cfg, metaToolNames: new Set(), now: 1 });
+  const out = applyCompression({ state, messages: cores, ranges: [{ startId: "m00001", endId: "m00021", summary: "S".repeat(200) }], config: CONFIG, metaToolNames: new Set(), now: 1 });
   assert.equal(out.outcome, "refused");
   assert.match(out.result, /too small/);
   assert.equal(JSON.stringify(state), before);
 });
 
-test("应用：范围碰到软保护区就被截断到保护区之前，并给出说明", () => {
+test("应用：显式开启软保护区时，范围碰到保护区就被截断到保护区之前并给出说明", () => {
   const b = body(30, 800);
   const { cores } = anthropicToCore(b);
   const state = initialAcpState();
-  run(b, state, 60000);
-  // 一路要到最后一条：结尾的软保护区不许折，范围在那里被截断
-  const out = applyCompression({ state, messages: cores, ranges: [{ startId: "m00001", endId: "m00060", summary: "S".repeat(300) }], config: CONFIG, metaToolNames: new Set(), now: 1 });
+  const tailCfg = resolveAcpConfig({ preserveRecentMessages: 3, preserveRecentTokens: 5000 });
+  run(b, state, 60000, tailCfg);
+  // 一路要到最后一条：结尾的软保护区不许折，范围在那里被截断且仍覆盖了全部非保护前沿
+  const out = applyCompression({ state, messages: cores, ranges: [{ startId: "m00001", endId: "m00060", summary: "S".repeat(300) }], config: tailCfg, metaToolNames: new Set(), now: 1 });
   assert.equal(out.outcome, "applied", out.result);
   const end = refNumberOf(out.blocks[0].endRef);
   assert.ok(end < 60 && end >= 40, "截断后的终点落在保护区之前: " + out.blocks[0].endRef);
   assert.ok(out.ranges[0].notes.length > 0, "截断要给出说明");
   assert.match(out.ranges[0].notes[0], /protected/);
   // 被折的消息之外，保护区里的消息在下一轮视图里仍然可见
-  const r = run(b, out.state, 60000);
+  const r = run(b, out.state, 60000, tailCfg);
   const visible = r.view.filter((v) => v.tag).map((v) => v.tag.match(/>(m\d+)</)[1]);
   assert.equal(visible[visible.length - 1], "m00061", "最后一条用户消息还在");
 });
@@ -318,7 +347,7 @@ test("应用：范围从工具结果开始会被扩到原子边界，把它的�
   const { cores } = anthropicToCore(b);
   const state = initialAcpState();
   run(b, state, 100000);
-  const out = applyCompression({ state, messages: cores, ranges: [{ startId: "m00002", endId: "m00018", summary: "S".repeat(300) }], config: CONFIG, metaToolNames: new Set(), now: 1 });
+  const out = applyCompression({ state, messages: cores, ranges: [{ startId: "m00002", endId: "m00061", summary: "S".repeat(300) }], config: CONFIG, metaToolNames: new Set(), now: 1 });
   assert.equal(out.outcome, "applied", out.result);
   assert.equal(out.blocks[0].startRef, "m00001", "起点的工具调用一并折入");
 });
@@ -329,13 +358,14 @@ test("应用：块边界蒸馏——T1 块 → T2，T2 块 → T3，T3 再压仍
   const state = initialAcpState();
   run(b, state, 300000);
   const meta = new Set();
+  // 同批连续分区覆盖完整前沿 m00001–m00181
   const t1 = applyCompression({
     state,
     messages: cores,
     ranges: [
-      { startId: "m00001", endId: "m00020", topic: "A", summary: "A".repeat(300) },
-      { startId: "m00021", endId: "m00040", topic: "B", summary: "B".repeat(300) },
-      { startId: "m00041", endId: "m00060", topic: "C", summary: "C".repeat(300) },
+      { startId: "m00001", endId: "m00060", topic: "A", summary: "A".repeat(300) },
+      { startId: "m00061", endId: "m00120", topic: "B", summary: "B".repeat(300) },
+      { startId: "m00121", endId: "m00181", topic: "C", summary: "C".repeat(300) },
     ],
     config: CONFIG,
     metaToolNames: meta,
@@ -363,14 +393,15 @@ test("应用：块边界蒸馏——T1 块 → T2，T2 块 → T3，T3 再压仍
   assert.equal(t3b.blocks[0].tier, 3, "最高 T3");
 });
 
-test("应用：纯消息范围里已有的 T1 块被并入新块", () => {
+test("应用：appendOnly=false 时纯消息范围里已有的 T1 块被并入新块", () => {
   const b = body(60, 900);
   const { cores } = anthropicToCore(b);
   const state = initialAcpState();
-  run(b, state, 200000);
+  const legacy = resolveAcpConfig({ appendOnly: false });
+  run(b, state, 200000, legacy);
   const meta = new Set();
-  const first = applyCompression({ state, messages: cores, ranges: [{ startId: "m00001", endId: "m00020", summary: "A".repeat(300) }], config: CONFIG, metaToolNames: meta, now: 1 });
-  const second = applyCompression({ state: first.state, messages: cores, ranges: [{ startId: "m00001", endId: "m00040", summary: "B".repeat(400) }], config: CONFIG, metaToolNames: meta, now: 2 });
+  const first = applyCompression({ state, messages: cores, ranges: [{ startId: "m00001", endId: "m00020", summary: "A".repeat(300) }], config: legacy, metaToolNames: meta, now: 1 });
+  const second = applyCompression({ state: first.state, messages: cores, ranges: [{ startId: "m00001", endId: "m00040", summary: "B".repeat(400) }], config: legacy, metaToolNames: meta, now: 2 });
   assert.equal(second.outcome, "applied", second.result);
   assert.equal(second.blocks[0].tier, 1);
   assert.deepEqual(
@@ -384,8 +415,9 @@ test("应用：各种拒绝——未知 ref、摘要过短、边界混用、整�
   const b = body(30, 1200);
   const { cores } = anthropicToCore(b);
   const state = initialAcpState();
-  run(b, state, 100000);
-  const apply = (ranges) => applyCompression({ state, messages: cores, ranges, config: CONFIG, metaToolNames: new Set(), now: 1 }).result;
+  const tailCfg = resolveAcpConfig({ preserveRecentMessages: 3, preserveRecentTokens: 5000 });
+  run(b, state, 100000, tailCfg);
+  const apply = (ranges) => applyCompression({ state, messages: cores, ranges, config: tailCfg, metaToolNames: new Set(), now: 1 }).result;
   assert.match(apply([{ startId: "m00001", endId: "m99999", summary: "S".repeat(200) }]), /Unknown or no-longer-present ref/);
   assert.match(apply([{ startId: "m00001", endId: "m00010", summary: "short" }]), /Summary too short/);
   assert.match(apply([{ startId: "m00001", endId: "b1", summary: "S".repeat(200) }]), /Mixed boundaries/);
@@ -448,19 +480,20 @@ test("Anthropic 适配：视图未改动时写回的请求体与原请求体一�
   assert.deepEqual(out.system, b.system);
 });
 
-test("Anthropic 适配：折叠后的请求体结构合法，摘要、系统提示、nudge 都在", () => {
-  const b = body(40, 1200);
-  // 上游的形态是严格交替的：去掉结尾那条紧挨着工具结果的用户消息。
-  // （原本就相邻的两条 user 写回时原样保留，那种形态另有用例，见 acp-protocols-assemble.test.js）
-  b.messages.pop();
-  const { cores, slots } = anthropicToCore(b);
+test("Anthropic 适配：折叠后追加新对话的请求体结构合法，摘要、系统提示、nudge 都在", () => {
+  const b1 = body(20, 1200);
+  b1.messages.pop();
+  const { cores: cores1 } = anthropicToCore(b1);
   let state = initialAcpState();
   const meta = new Set([COMPRESS_TOOL]);
-  processTurn({ messages: cores, state, config: CONFIG, limit: LIMIT, tokenCount: 100000, tokenCountSource: "usage", compressToolName: COMPRESS_TOOL, injectNudge: false });
-  // applyCompression 返回新状态、不改入参：成功后由调用方保存它
-  const a = applyCompression({ state, messages: cores, ranges: [{ startId: "m00001", endId: "m00020", summary: "S".repeat(300) }], config: CONFIG, metaToolNames: meta, now: 1 });
+  processTurn({ messages: cores1, state, config: CONFIG, limit: LIMIT, tokenCount: 100000, tokenCountSource: "usage", compressToolName: COMPRESS_TOOL, injectNudge: false });
+  // 全前沿折叠前 20 轮（m00001–m00040），再追加新轮次进入下一次请求
+  const a = applyCompression({ state, messages: cores1, ranges: [{ startId: "m00001", endId: "m00040", summary: "S".repeat(300) }], config: CONFIG, metaToolNames: meta, now: 1 });
   assert.equal(a.outcome, "applied", a.result);
   state = a.state;
+  const b = body(40, 1200);
+  b.messages.pop();
+  const { cores, slots } = anthropicToCore(b);
   const r = processTurn({ messages: cores, state, config: CONFIG, limit: LIMIT, tokenCount: LIMIT * 0.8, tokenCountSource: "usage", compressToolName: COMPRESS_TOOL });
   assert.equal(r.decision.shouldInject, true);
   const out = applyView(b, cores, slots, r.view, { systemText: "SYS", nudgeText: "NUDGE" });
@@ -489,7 +522,7 @@ test("Anthropic 适配：成功的 compress 调用在视图里都换成短指针
   run(b, state, 1000);
   push("call1", "m00001–m00002\n" + "S".repeat(300));
   run(b, state, 2000);
-  const loose = resolveAcpConfig({ minCompressRange: 0, preserveRecentMessages: 1, preserveRecentTokens: 0 });
+  const loose = resolveAcpConfig({ minCompressRange: 0, appendOnly: false, preserveRecentMessages: 1, preserveRecentTokens: 0 });
   // 块靠「创建它的那次调用的 content 哈希」与历史里的调用对应（请求里拿不到工具调用的 ID）
   const content1 = "m00001–m00002\n" + "S".repeat(300);
   const content2 = "m00003–m00004\n" + "T".repeat(300);
@@ -497,18 +530,18 @@ test("Anthropic 适配：成功的 compress 调用在视图里都换成短指针
   assert.equal(a1.outcome, "applied", a1.result);
   state = a1.state;
   // 成功的调用：摘要已由块渲染，调用参数换成短指针，不在上下文里重复占一份
-  const keep = run(b, state, 3000);
+  const keep = run(b, state, 3000, loose);
   const call1 = keep.view.find((v) => v.toolCallId === "call1");
   assert.match(call1.inputOverride.content, /retired compress call\] — summary kept in block b1/);
   // 首行的范围头保留：模型照着最近的例子写新调用，例子必须始终示范正确格式
   assert.ok(call1.inputOverride.content.startsWith("m00001–m00002\n" + "[switchman: retired compress call]"), call1.inputOverride.content);
   // 又一次成功的调用
   push("call2", "m00003–m00004\n" + "T".repeat(300));
-  run(b, state, 4000);
+  run(b, state, 4000, loose);
   const a2 = applyCompression({ state, messages: anthropicToCore(b).cores, ranges: [{ startId: "m00003", endId: "m00004", summary: "T".repeat(300) }], config: loose, metaToolNames: new Set([COMPRESS_TOOL]), callKey: callKeyOfContent({ content: content2 }), now: 2 });
   assert.equal(a2.outcome, "applied", a2.result);
   state = a2.state;
-  const r = run(b, state, 5000);
+  const r = run(b, state, 5000, loose);
   const old = r.view.find((v) => v.toolCallId === "call1");
   assert.match(old.inputOverride.content, /retired compress call\] — summary kept in block b1/);
   const newest = r.view.find((v) => v.toolCallId === "call2");
@@ -516,16 +549,16 @@ test("Anthropic 适配：成功的 compress 调用在视图里都换成短指针
   // 还没有块的最新一次调用（失败或待定）：原样保留，模型可以据此重试
   const pending = "m00005–m00006\n" + "P".repeat(300);
   push("call3", pending);
-  const pendingView = run(b, state, 6000).view.find((v) => v.toolCallId === "call3");
+  const pendingView = run(b, state, 6000, loose).view.find((v) => v.toolCallId === "call3");
   assert.equal(pendingView.inputOverride, undefined);
   assert.equal(pendingView.input.content, pending);
 });
 
 test("Anthropic 适配：宿主把被盖住的消息裁掉后，摘要按 ref 序号插回原位（块不会悄悄消失）", () => {
   const b = body(6, 100);
-  const loose = resolveAcpConfig({ minCompressRange: 0, preserveRecentMessages: 1, preserveRecentTokens: 0 });
+  const loose = resolveAcpConfig({ minCompressRange: 0, appendOnly: false, preserveRecentMessages: 1, preserveRecentTokens: 0 });
   let state = initialAcpState();
-  run(b, state, 1000); // 先跑一遍，给消息分配 ref
+  run(b, state, 1000, loose); // 先跑一遍，给消息分配 ref
   // 块盖住第一轮工具往返（m00001–m00002）
   const content = "m00001–m00002\n" + "S".repeat(300);
   const a = applyCompression({ state, messages: anthropicToCore(b).cores, ranges: [{ startId: "m00001", endId: "m00002", summary: "S".repeat(300) }], config: loose, metaToolNames: new Set([COMPRESS_TOOL]), callKey: callKeyOfContent({ content }), now: 1 });
@@ -556,9 +589,9 @@ test("工具执行：compress / decompress / search_context / acp_status 串起�
   const session = openSession({ state: null, messages: cores, config: CONFIG, limit: LIMIT, compressToolName: COMPRESS_TOOL });
   const status0 = runStatus(session, { config: CONFIG });
   assert.match(status0.text, /ACP Status:/);
-  assert.match(status0.text, /COMPRESSIBLE RANGES/);
-  // compress：折前两段
-  const c = runCompress(session, { content: "m00001–m00020 认证\n" + "A".repeat(400) + "\nm00021–m00040 部署\n" + "B".repeat(400) }, { config: CONFIG, compressToolName: COMPRESS_TOOL, compressCallId: "cc", now: 1 });
+  assert.match(status0.text, /FRONTIER \(append-only/);
+  // compress：同批两段连续覆盖完整前沿 m00001–m00121
+  const c = runCompress(session, { content: "m00001–m00060 认证\n" + "A".repeat(400) + "\nm00061–m00121 部署\n" + "B".repeat(400) }, { config: CONFIG, compressToolName: COMPRESS_TOOL, compressCallId: "cc", now: 1 });
   assert.equal(c.ok, true, c.text);
   assert.match(c.text, /2 block\(s\)/);
   const session2 = openSession({ state: c.state, messages: cores, config: CONFIG, limit: LIMIT, compressToolName: COMPRESS_TOOL });
@@ -580,7 +613,7 @@ test("工具执行：compress / decompress / search_context / acp_status 串起�
   const status1 = runStatus(session2, { config: CONFIG });
   assert.match(status1.text, /T1: b1/);
   // 拒绝：摘要过短
-  const bad = runCompress(session2, { content: "m00041–m00050\nshort" }, { config: CONFIG, compressToolName: COMPRESS_TOOL, now: 2 });
+  const bad = runCompress(session2, { content: "b1–b2\nshort" }, { config: CONFIG, compressToolName: COMPRESS_TOOL, now: 2 });
   assert.equal(bad.ok, false);
   assert.match(bad.text, /Summary too short/);
   // collectContent 的截断提示
@@ -591,7 +624,7 @@ test("工具执行：compress / decompress / search_context / acp_status 串起�
 
 test("块蒸馏：块之间夹着 compress 元调用和已升层的块时，整段同层块仍可一次蒸馏且不误吞高层块", () => {
   const b = body(20, 400);
-  const loose = resolveAcpConfig({ minCompressRange: 0, preserveRecentMessages: 1, preserveRecentTokens: 0 });
+  const loose = resolveAcpConfig({ minCompressRange: 0, appendOnly: false, preserveRecentMessages: 1, preserveRecentTokens: 0 });
   const meta = new Set([COMPRESS_TOOL]);
   const pushCompress = (id, content) => {
     b.messages.push({ role: "assistant", content: [{ type: "tool_use", id, name: COMPRESS_TOOL, input: { content } }] });

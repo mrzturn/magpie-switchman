@@ -81,23 +81,25 @@ for (const protocol of PROTOCOLS) {
     assert.equal(anchored.info.tokenCountSource, "usage");
     assert.equal(anchored.info.contextTokens, 80100);
 
-    // 3. 用量增长达到 22.5K 门且 T1 ≥ 50K：触发 T1 nudge；只有 anthropic 附带 ANTHROPIC_LANE_NOTE
+    // 3. 用量增长达到 22.5K 门且 T1 ≥ 50K：触发强制 T1 nudge；只有 anthropic 附带 ANTHROPIC_LANE_NOTE
     assert.equal(recordUsage({ body: USAGE[protocol](103000, 100), ctx, o, protocol }), true);
     const nudged = send(script2);
     assert.equal(nudged.info.nudge, 1);
     assertStillValid(nudged.body, protocol, render(script2, protocol, { body: { tools: TOOLS[protocol] } }));
-    const nudgeText = texts(nudged.body, protocol).find((t) => t.includes("Compressible ranges"));
+    const nudgeText = texts(nudged.body, protocol).find((t) => t.includes("MANDATORY COMPRESSION"));
     assert.ok(nudgeText && nudgeText.includes(T("compress")), "nudge 里写明工具名");
     assert.equal(nudgeText.includes("Never emit `<analysis>`"), protocol === "anthropic", "lane 附注只在 anthropic 出现");
     assert.ok(formatSummaryLog(nudged.info).includes("nudge T1"));
 
-    // 4. 模拟 ZCode 插件执行 compress（读写同一个会话目录里的 state.json）：下一个请求折叠生效
+    // 4. 模拟 ZCode 插件执行 compress（全前沿追加折叠）：局部留尾被拒，覆盖完整前沿 m00001–m00124 生效
     const sdir = fileIn(o.sessionsDir, "s_" + protocol);
     const state = JSON.parse(fs.readFileSync(fileIn(sdir, "state.json"), "utf8"));
     const meta = JSON.parse(fs.readFileSync(fileIn(sdir, "meta.json"), "utf8"));
     const { cores } = toCore(protocol, render(script2, protocol, { body: { tools: TOOLS[protocol] } }));
     const sess = openSession({ state, messages: cores, config: meta.config, limit: meta.limit, compressToolName: meta.compressToolName });
-    const comp = runCompress(sess, { content: "m00001–m00030 阶段一\n" + "S".repeat(300) }, { config: meta.config, compressToolName: meta.compressToolName, now: 1 });
+    const partial = runCompress(sess, { content: "m00001–m00030 局部\n" + "S".repeat(300) }, { config: meta.config, compressToolName: meta.compressToolName, now: 1 });
+    assert.equal(partial.ok, false, "默认 appendOnly 拒绝只折局部并留尾");
+    const comp = runCompress(sess, { content: "m00001–m00124 阶段一\n" + "S".repeat(300) }, { config: meta.config, compressToolName: meta.compressToolName, now: 1 });
     assert.equal(comp.ok, true, comp.text);
     fs.writeFileSync(fileIn(sdir, "state.json"), JSON.stringify(comp.state));
     const afterFold = send(script2);

@@ -167,6 +167,11 @@ export function applyView(body, cores, slots, view, extra) {
     else if (Array.isArray(out.system)) out.system = out.system.concat([{ type: "text", text: extra.systemText }]);
     else out.system = [{ type: "text", text: extra.systemText }];
   }
+  // 强制折叠升级：在未开启 extended thinking 时，协议级锁定 tool_choice 到 compress（Anthropic 禁止 thinking 与强制 tool_choice 同时启用）
+  if (extra && typeof extra.forceToolName === "string" && extra.forceToolName !== "") {
+    const thinkingEnabled = !!(out.thinking && typeof out.thinking === "object" && out.thinking.type !== "disabled");
+    if (!thinkingEnabled) out.tool_choice = { type: "tool", name: extra.forceToolName };
+  }
   return out;
 }
 

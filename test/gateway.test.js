@@ -151,9 +151,19 @@ test("响应的 usage 被记下来，下一次请求的触发判断以实测值�
   assert.equal(grown.info.growth, 23000);
 });
 
-test("CCR 先于摘要：超长工具结果先换成占位符，消息库里存的也是占位符", () => {
+test("摘要模式默认关闭 CCR（ccrInSummaries=false），不原地篡改历史工具结果以保前缀缓存", () => {
   const dir = tmpDir();
   const o = options(dir);
+  const b = body(60, 4000);
+  const out = send(b, ctxFor("s1"), o);
+  assert.equal(out.info.folded, 0, "摘要模式下默认不跑 CCR");
+  const results = out.body.messages.flatMap((m) => (Array.isArray(m.content) ? m.content : [])).filter((c) => c.type === "tool_result");
+  assert.equal(results.some((c) => typeof c.content === "string" && c.content.includes("[switchman folded")), false, "原文工具结果未被 CCR 占位符改写");
+});
+
+test("显式开启 ccrInSummaries 时，CCR 先于摘要：超长工具结果先换成占位符，消息库里存的也是占位符", () => {
+  const dir = tmpDir();
+  const o = Object.assign({}, options(dir), { ccrInSummaries: true });
   const b = body(60, 4000);
   const out = send(b, ctxFor("s1"), o);
   assert.ok(out.info.folded > 0, "应当折叠了超长工具结果");
@@ -192,7 +202,7 @@ test("到时机时 nudge 作为尾随的 user 消息追加，并写进日志行"
   assert.equal(last.role, "user");
   const all = texts(out.body);
   assert.ok(all[all.length - 1].includes(T("compress")), "nudge 里写明工具名");
-  assert.ok(all[all.length - 1].includes("Compressible ranges"));
+  assert.ok(all[all.length - 1].includes("MANDATORY COMPRESSION"));
   const line = formatSummaryLog(Object.assign(out.info, { ms: 12 }));
   assert.ok(line.includes("nudge T1") && line.includes("ctx 103K/500K"), line);
 });
@@ -227,13 +237,13 @@ test("F9：同 sessionId 的侧路辅助请求（缺 system-reminder 且工具�
   assert.ok(r1);
   await onResponse({ usage: { input_tokens: 45000, output_tokens: 200 } }, ctx);
 
-  // 用主会话建一个覆盖前 6 轮的摘要块
+  // 用主会话建一个覆盖完整前沿（m00003–m00027，保留 pinned 首条多块 user 消息）的摘要块
   const sessBefore = loadSession(o.sessionsDir, "s-f9");
   assert.ok(sessBefore);
   const comp = applyCompression({
     state: sessBefore.state,
     messages: sessBefore.messages,
-    ranges: [{ startId: "m00004", endId: "m00014", topic: "前几轮探查", summary: "已确认仓库的目录结构与入口文件，记录了关键路径、配置加载顺序以及各模块之间的调用关系，供后续步骤直接引用。" }],
+    ranges: [{ startId: "m00003", endId: "m00027", topic: "前几轮探查", summary: "已确认仓库的目录结构与入口文件，记录了关键路径、配置加载顺序以及各模块之间的调用关系，供后续步骤直接引用。" }],
     config: Object.assign({}, sessBefore.meta.config, { minCompressRange: 0 }),
   });
   assert.equal(comp.blocksCreated, 1, comp.result);
@@ -300,7 +310,7 @@ test("F9：主会话偶发移除零星中间提醒（非 sidecar）仍按 contin
   const comp = applyCompression({
     state: s0.state,
     messages: s0.messages,
-    ranges: [{ startId: "m00004", endId: "m00014", topic: "早期步骤", summary: "保留早期探查摘要，用于验证主会话偶发移除零星中间提醒之后仍按 continue 续接、不丢已创建的摘要块与 ref。" }],
+    ranges: [{ startId: "m00003", endId: "m00027", topic: "早期步骤", summary: "保留早期探查摘要，用于验证主会话偶发移除零星中间提醒之后仍按 continue 续接、不丢已创建的摘要块与 ref。" }],
     config: Object.assign({}, s0.meta.config, { minCompressRange: 0 }),
   });
   assert.equal(comp.blocksCreated, 1, comp.result);

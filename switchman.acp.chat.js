@@ -156,6 +156,9 @@ export function chatApplyView(body, cores, slots, view, extra) {
     filler: () => ({ role: "user", content: "[…]" }),
   });
   appendChatSystem(out, extra && extra.systemText);
+  if (extra && typeof extra.forceToolName === "string" && extra.forceToolName !== "") {
+    out.tool_choice = { type: "function", function: { name: extra.forceToolName } };
+  }
   return out;
 }
 

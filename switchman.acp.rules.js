@@ -7,10 +7,10 @@ export const LANGUAGE_PRESERVATION_RULE =
   "Preserve the source conversation's primary language. Do not translate a monolingual conversation without a user request. For mixed-language source, preserve each segment's language. Keep code, commands, identifiers, and quoted text verbatim when the tier's fidelity rules retain them.";
 
 export const COMPRESS_PHILOSOPHY = `Compression Philosophy:
-- All compression serves the primary task, but be frugal.
-- Context capacity is precious. Save context by compressing consumed outputs, not by avoiding tools.
-- Compress by need, not by percentage.
-- Work from summaries, not raw tool outputs. All listed ranges (user prompts, tool outputs, code, logs, exploration, intermediate steps) should be compressed to summary format — the ONLY exceptions are protected content, content the current step is actively using, or critical content you cannot reconstruct.`;
+- All compression serves the primary task, but be frugal and cache-friendly.
+- Context capacity is precious. Save context by compressing into append-only summary blocks when triggered, not by avoiding tools.
+- Never fold partially or out of order. When compression triggers, fold the ENTIRE listed frontier range (all content after the system prompt and existing fixed blocks) into ONE appended block so existing fixed blocks remain byte-immutable and prompt cache stays intact.
+- Work from self-contained summaries, not raw tool outputs. Preserve exact file paths, code lines, decisions, constraints, and Open objectives in the summary so you can resume work immediately without re-reading.`;
 
 export const HOW_TO_COMPRESS_RULES = `HOW TO COMPRESS
 

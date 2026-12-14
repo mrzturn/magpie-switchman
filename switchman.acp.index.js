@@ -7,7 +7,8 @@ export { processTurn, collectContent, renderSummaryText, callKeyOfContent, SUMMA
 export { applyCompression, deactivateBlock } from "./switchman.acp.apply.js";
 export { parseCompressArgs } from "./switchman.acp.parse.js";
 export { renderNudgeText, countSummaryTokens } from "./switchman.acp.nudge.js";
-export { ACP_TOOLS, TOOL_NAMES, findAcpTools, baseToolName, buildCompressSystemPrompt } from "./switchman.acp.tools.js";
+export { computeFrontierRange, buildCompressibleRanges } from "./switchman.acp.recommend.js";
+export { ACP_TOOLS, TOOL_NAMES, findAcpTools, baseToolName, hasSummaryTools, pickCompressToolFromMap, buildCompressSystemPrompt } from "./switchman.acp.tools.js";
 export { statusText, searchContext, searchText } from "./switchman.acp.report.js";
 export { anthropicToCore, applyView, findTool, usageOfResponse } from "./switchman.acp.anthropic.js";
 export { computeAtomIds, atomBounds, snapToAtoms } from "./switchman.acp.atoms.js";

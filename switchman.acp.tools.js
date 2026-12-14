@@ -26,15 +26,54 @@ export function findAcpTools(tools) {
   return found;
 }
 
+/** 工具名前缀（ZCode 会给 MCP 工具加 mcp__plugin_<市场>_<插件>__ 前缀） */
+function prefixOf(name) {
+  const at = name.lastIndexOf("__");
+  return at >= 0 ? name.slice(0, at + 2) : "";
+}
+
+/**
+ * 判断请求里声明的工具集合是否属于本内核这一套：compress + 至少一个同前缀同伴
+ * （decompress / search_context / acp_status）。纯 JS 零 Node 依赖，同步中间件与网关钩子共用。
+ */
+export function pickCompressToolFromMap(tools) {
+  const c = tools && tools.compress;
+  if (!c) return null;
+  const p = prefixOf(c);
+  const mate = [tools.decompress, tools.acp_status, tools.search_context].some((n) => n && prefixOf(n) === p);
+  return mate ? c : null;
+}
+
+/** 从四个协议的请求体中提取工具名并判断是否启用了摘要模式（供 moejs 同步中间件零依赖快速判别） */
+export function hasSummaryTools(body, protocol) {
+  if (!body || typeof body !== "object") return false;
+  const names = [];
+  if (protocol === "gemini") {
+    for (const t of Array.isArray(body.tools) ? body.tools : []) {
+      const decls = t && (t.functionDeclarations !== undefined ? t.functionDeclarations : t.function_declarations);
+      for (const d of Array.isArray(decls) ? decls : []) if (d && typeof d.name === "string") names.push({ name: d.name });
+    }
+  } else {
+    for (const t of Array.isArray(body.tools) ? body.tools : []) {
+      if (t && t.function && typeof t.function.name === "string") names.push({ name: t.function.name });
+      else if (t && typeof t.name === "string") names.push({ name: t.name });
+    }
+    if (protocol === "chat") {
+      for (const f of Array.isArray(body.functions) ? body.functions : []) if (f && typeof f.name === "string") names.push({ name: f.name });
+    }
+  }
+  return pickCompressToolFromMap(findAcpTools(names)) !== null;
+}
+
 const COMPRESS_CONTENT_DESCRIPTION =
-  "ONE plain string holding ALL ranges to compress — each block starts with its 'm00150–m00220 optional topic' header line followed by that block's summary markdown. Batch multiple ranges into ONE call — do not split into one call per range.";
+  "ONE plain string holding the FULL append-only frontier range to compress — start with its 'm00013–m00151 optional topic' header line followed by the self-contained summary markdown. Must cover ALL uncompressed content after the system prompt and existing fixed blocks (no gaps, no partial ranges, no leftover tail).";
 
 /** MCP 工具定义（inputSchema 是标准 JSON Schema） */
 export const ACP_TOOLS = [
   {
     name: "compress",
     description:
-      "Replace consumed conversation ranges with self-contained summaries you write, identified by their refs. content = ONE plain string holding ALL ranges — each block starts with its 'm00150–m00220 optional topic' header line followed by that block's summary. Batch multiple ranges into ONE call — do not split into one call per range. Use when content is genuinely consumed.",
+      "Append-only full-frontier compression: replace ALL uncompressed conversation content after the system prompt and existing fixed blocks with ONE self-contained summary block. content = ONE plain string starting with 'mNNNNN–mNNNNN optional topic' followed by the summary. Partial or out-of-order ranges are rejected to protect prompt cache. Execute immediately when a mandatory compression directive appears.",
     inputSchema: {
       type: "object",
       properties: { content: { type: "string", description: COMPRESS_CONTENT_DESCRIPTION } },
@@ -79,14 +118,12 @@ export const ACP_TOOLS = [
 export const ACP_ANNOTATIONS = { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false };
 for (const tool of ACP_TOOLS) tool.annotations = { ...ACP_ANNOTATIONS };
 
-export const WHEN_NOT_TO_COMPRESS = `WHEN NOT TO COMPRESS
-All compression serves the primary task — never the other way around: a fold costs a summary that must carry the range forward, so a range still doing work is not worth folding.
-- Mid-task, do not compress on your own initiative. While you are actively in the current step — the file you just edited, the error you just hit, the decision you are making — the range you are working from stays visible. A summary you decompress back minutes later saved nothing.
-- A nudge mid-task is judged by its voice, not obeyed blindly. An emergency nudge (context limit reached) means compress now — but still in task order: consumed tool outputs first, never what the current step is reading. A routine nudge is advisory: if the task is still running, either do nothing or partially compress — fold only the consumed part of a range and leave the live part; unconsumed ranges reappear in later nudges.
-- When you do fold a nudged range, fold its consumed whole, not a sliver. A nudge only fires for ranges that already earned a fold by volume; compressing just a sliver pays the same re-bill while leaving smaller crumbs that are harder to earn a fold on next time.
-- While discussing with the user, do not fold the discussion. A proposal, design debate, or requirement exchange is live content, not content already consumed. If a message in the range must stay verbatim (intent, constraints, acceptance criteria), exclude it from the range instead of compressing it.
-- Compress is not a closing ritual. Finishing a sub-task, answering the user, or ending a turn is not a reason to compress "to tidy up". Compress because the content was consumed by what comes next — otherwise the next step re-reads through the summary instead of the original. Context size is a number, not dirt: while consumed history sits in the cache it costs almost nothing per turn — the bill appears the moment you fold it. Keeping the context small is not a goal; keeping the bill small is.
-- Never compress tiny content, and never compress on a whim. Every compress call invalidates the upstream prefix cache from the fold point on, so every later turn re-pays the history after that point: the tokens you already held in the cache were nearly free, and folding them is the expensive step. A proactive fold has to save clearly more than it re-bills — if it would save less than a routine nudge would have asked for, it is usually not worth it.`;
+export const WHEN_NOT_TO_COMPRESS = `WHEN TO COMPRESS AND WHEN NOT TO COMPRESS
+Prompt cache hits depend on keeping the prefix ([system prompt] + [pinned start] + [existing fixed summary blocks]) byte-immutable and strictly appending new summary blocks at the frontier:
+- NEVER ignore, defer, or partially execute a \`[MANDATORY COMPRESSION REQUIRED]\` or \`[EMERGENCY]\` directive. When the gateway triggers compression, IMMEDIATELY pause other tool calls for that turn and call \`compress\` as your SOLE tool call covering the ENTIRE listed frontier range (\`frontierStart–frontierEnd\`) from right after the last fixed block to the end.
+- NEVER fold partially, skip ahead, or insert a summary block before existing content: leaving uncompressed messages after a new block invalidates the entire trailing prompt cache, and the gateway will reject non-frontier or partial ranges.
+- Outside a mandatory trigger, do NOT proactively compress small slices or compress "to tidy up" mid-task. Every compression pays a one-time cache write for the new summary block, so wait for the gateway's trigger unless the user explicitly asks to compress now.
+- Write every summary to be self-contained (exact file paths with line numbers, code lines, decisions, constraints, and \`Open objectives:\`) so you can resume the active step immediately on the very next turn after \`compress\` returns.`;
 
 const ACP_TAGS = `ACP TAGS
 Addressable messages in the conversation are annotated with a <acp tokens="2.1K" type="Bash">m00175</acp> tag showing its reference ID, approximate token size, and content type. These tags are system metadata injected by the gateway. NEVER echo, repeat, or reference these XML tags in your responses — the tags must not appear in your output. Use only the ref ID (e.g. m00005) inside compress calls, never the XML wrapper. The token size is approximate — treat it as a relative guide, not an exact count.
@@ -108,11 +145,12 @@ export function buildCompressSystemPrompt(names) {
   const n = (k) => names[k] || k;
   const tools = `TOOLS
 You have four context-management tools:
-- ${n("compress")} — Replace consumed conversation ranges with self-contained summaries you write. ONE call carries EVERY range: content = "m00150–m00220 Auth\\nsummary…\\nm00300–m00350 Deploy\\nsummary…" — one plain string, one block per range, each block starting with its 'mNNNNN–mNNNNN optional topic' header line followed by that block's summary. A single range is the same shape with one block. Never split a batch into one call per range. m… refs fold raw messages (and merge any T1 blocks inside) into a T1 block; b…–b… refs distill existing blocks one tier up (T1 → T2 → T3).
+- ${n("compress")} — Append-only full-frontier compression: replace ALL uncompressed content after the system prompt and existing fixed blocks with ONE self-contained summary block. Format: content = "m00013–m00151 Optional topic\\nsummary…" (one header line 'mNNNNN–mNNNNN optional topic' followed by markdown summary). Partial or out-of-order ranges are rejected to protect prompt cache; wait for the gateway's mandatory trigger and cover the entire listed frontier in one block. For T2/T3 distillation when triggered, pass 'b1–b4 optional topic' to merge consecutive fixed blocks one tier up.
 - ${n("decompress")} — Restore a previously compressed block's content as the tool result (read-only). Example: ${n("decompress")}({ blockId: "b5" }) or ${n("decompress")}({ startId: "m00150", endId: "m00160" }).
 - ${n("search_context")} — Search stored compressed-block summaries and folded-away originals by keyword — NOT your currently visible messages. Use BEFORE decompressing to find the right block. Example: ${n("search_context")}({ query: "auth token refresh" }).
-- ${n("acp_status")} — Context status with compressible ranges. No args = overview + ranges. Use to find what to compress next.
+- ${n("acp_status")} — Context status with the current append-only frontier range. No args = overview + frontier. Use to resolve current refs after an unknown-ref failure.
 Message refs belong to this conversation: mNNNNN ids are assigned in order and never change. If a ref is ever unknown, call ${n("acp_status")} for current refs before compressing.`;
   const howTo = HOW_TO_COMPRESS_RULES.replace(/`compress`/g, "`" + n("compress") + "`");
-  return [COMPRESS_PHILOSOPHY, howTo, WHEN_NOT_TO_COMPRESS, ACP_TAGS, tools, SUMMARIES_IN_CONTEXT].join("\n\n");
+  const whenTo = WHEN_NOT_TO_COMPRESS.replace(/`compress`/g, "`" + n("compress") + "`");
+  return [COMPRESS_PHILOSOPHY, howTo, whenTo, ACP_TAGS, tools, SUMMARIES_IN_CONTEXT].join("\n\n");
 }

@@ -58,6 +58,10 @@ export const DEFAULTS = {
   // —— 摘要压缩（模型自己写摘要；需要客户端装有注册 compress 工具的插件，比如 magpie-switchman-zcode-plugin）——
   // 请求里声明了 compress 工具时才启用：给消息标 ref、把旧历史折成摘要块、到时机发 nudge
   summaries: true,
+  // 摘要模式下是否仍对单条旧工具结果做原地 CCR 占位符折叠。
+  // 默认 false：原地篡改历史中段的单条工具结果会击穿 Anthropic/Copilot 等断点缓存，导致整段前缀反复重算；
+  // 摘要模式下由「前沿追加式整段摘要」统一回收上下文，两次摘要之间前缀零改动、缓存命中最大化。
+  ccrInSummaries: false,
   // 传给摘要内核的配置覆盖（增长步长、保护条数等），键名见 switchman.acp.config.js
   acp: {},
   // 会话数据目录（压缩状态、消息库、usage），空 = 与归档目录并列的 sessions/
@@ -200,9 +204,9 @@ export function resolveOptions(raw) {
     archive: bool(r.archive, DEFAULTS.archive),
     // 空串会让归档落成相对路径，按没配处理
     archiveDir: typeof r.archiveDir === "string" && r.archiveDir.trim() !== "" ? r.archiveDir : DEFAULTS.archiveDir,
-    archiveDir: typeof r.archiveDir === "string" && r.archiveDir.trim() !== "" ? r.archiveDir : DEFAULTS.archiveDir,
     archiveMaxAgeDays: int(r.archiveMaxAgeDays, DEFAULTS.archiveMaxAgeDays, 0, 3650),
     summaries: bool(r.summaries, DEFAULTS.summaries),
+    ccrInSummaries: bool(r.ccrInSummaries, DEFAULTS.ccrInSummaries),
     // 内核配置原样透传，由 resolveAcpConfig 逐项容错；不是对象就当没配
     acp: r.acp && typeof r.acp === "object" && !Array.isArray(r.acp) ? r.acp : {},
     // 空串表示「与归档目录并列」，是合法的默认值，所以不走会回落默认值的 str()

@@ -128,8 +128,20 @@ test("历史被重置后明细从头记，并留下 reset 事件", () => {
   assert.deepEqual(turns[0].events, [{ t: "reset" }]);
 });
 
-test("CCR 新折叠的工具结果记在这一步上（ccr），视图里的桩全部列出（folds）", () => {
-  const { o, ctx } = base("anthropic", "s_ccr");
+test("摘要模式默认关闭原地 CCR（ccrInSummaries=false），不原地改写历史工具结果", () => {
+  const { o, ctx } = base("anthropic", "s_ccr_off");
+  const script = makeScript(12, 4000);
+  const r = send(ctx, o, "anthropic", script);
+  assert.equal(r.info.folded, 0);
+  const t = turnsOf(o, ctx.session)[0];
+  assert.deepEqual(t.ccr, []);
+  assert.deepEqual(t.folds, []);
+  assert.equal(t.est.folded, 0);
+});
+
+test("显式开启 ccrInSummaries 时，CCR 新折叠的工具结果记在这一步上（ccr），视图里的桩全部列出（folds）", () => {
+  const { o: baseO, ctx } = base("anthropic", "s_ccr");
+  const o = Object.assign({}, baseO, { ccrInSummaries: true });
   // 工具结果离开新鲜区才折叠：多来几轮，前面的就会被折
   const script = makeScript(12, 4000);
   const r = send(ctx, o, "anthropic", script);

@@ -9,7 +9,7 @@ import { assertStillValid } from "./structure.js";
 
 const LIMIT = 500000;
 const COMPRESS = "mcp__plugin_switchman_switchman-zcode__compress";
-const CONFIG = resolveAcpConfig({ minCompressRange: 0, preserveRecentMessages: 1, preserveRecentTokens: 0 });
+const CONFIG = resolveAcpConfig({ minCompressRange: 0, preserveRecentMessages: 1, preserveRecentTokens: 0, appendOnly: false });
 const RETIRED = "[switchman: retired compress call]";
 
 /** 从四个协议的请求体里找出所有 compress 工具调用的 content 参数 */

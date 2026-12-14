@@ -8,8 +8,8 @@ import { assertStillValid } from "./structure.js";
 
 const LIMIT = 500000;
 const COMPRESS = "mcp__plugin_switchman_switchman-zcode__compress";
-const CONFIG = resolveAcpConfig({ preserveRecentMessages: 1, preserveRecentTokens: 0 });
-const FOLDED_TURNS = 10; // 前 10 轮工具往返（20 条核心消息）压成块 b1
+const CONFIG = resolveAcpConfig({});
+const FOLDED_TURNS = 10; // 前 10 轮工具往返（20 条核心消息）在前沿处压成块 b1，随后再追加新对话
 const TURNS = 12;
 const script = [{ user: "first user task" }];
 for (let i = 0; i < TURNS; i++) script.push({ tool: "Bash", input: { command: "echo " + i }, result: toolText(400, "t" + i) });
@@ -18,17 +18,16 @@ const SUMMARY = "S".repeat(300);
 const lineOf = (i) => "t" + i + " 000001"; // 第 i 个工具结果的第一行开头
 const TAG = '<acp tokens="';
 
-/** 做一次真实的折叠：前 FOLDED_TURNS 轮压成 b1，再带着系统说明与 nudge 写回请求体 */
+/** 做一次真实的前沿追加折叠：前 FOLDED_TURNS 轮满前沿压成 b1，然后追加后续对话并写回请求体 */
 function folded(protocol) {
-  const body = render(script, protocol);
-  const before = JSON.stringify(body);
-  const { cores, slots } = toCore(protocol, body);
-  const turn = (state) => processTurn({ messages: cores, state, config: CONFIG, limit: LIMIT, tokenCount: 100000, tokenCountSource: "usage", compressToolName: COMPRESS, injectNudge: false });
+  const prefixBody = render(script.slice(0, 1 + FOLDED_TURNS), protocol);
+  const prefix = toCore(protocol, prefixBody);
+  const turn = (cores, state) => processTurn({ messages: cores, state, config: CONFIG, limit: LIMIT, tokenCount: 100000, tokenCountSource: "usage", compressToolName: COMPRESS, injectNudge: false });
   const state = initialAcpState(); // 先过一遍 processTurn 给消息分配 ref（就地改 state）
-  turn(state);
+  turn(prefix.cores, state);
   const a = applyCompression({
     state,
-    messages: cores,
+    messages: prefix.cores,
     ranges: [{ startId: "m00001", endId: "m000" + FOLDED_TURNS * 2, topic: "调研", summary: SUMMARY }],
     config: CONFIG,
     metaToolNames: new Set([COMPRESS]),
@@ -36,7 +35,11 @@ function folded(protocol) {
     now: 1,
   });
   assert.equal(a.outcome, "applied", protocol + ": " + a.result);
-  const out = applyViewOf(protocol, body, cores, slots, turn(a.state).view, { systemText: "SYS_NOTE", nudgeText: "NUDGE_TEXT" });
+  // 压缩完成后继续追加 2 轮工具往返与最新提问
+  const body = render(script, protocol);
+  const before = JSON.stringify(body);
+  const { cores, slots } = toCore(protocol, body);
+  const out = applyViewOf(protocol, body, cores, slots, turn(cores, a.state).view, { systemText: "SYS_NOTE", nudgeText: "NUDGE_TEXT" });
   return { body, out, before };
 }
 

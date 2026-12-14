@@ -16,16 +16,12 @@ import { contextWindowFor } from "./switchman.options.js";
 import { planRequest } from "./switchman.plan.js";
 import { applyPlan } from "./switchman.kernel.js";
 import { resolveArchiveDir, archiveText } from "./switchman.archive.js";
+import { hash64 } from "./switchman.hash.js";
 import * as PROTO from "./switchman.acp.protocols.js";
 import { resolveSessionsDir, sessionKeyOf, loadSession, saveSession, saveUsage, compareHistory, resetSession, collectSessionGarbage, initialAcpState } from "./switchman.session.js";
 import { ensureKernelPublished, resolveKernelRoot } from "./switchman.kernel-publish.js";
-import { resolveAcpConfig, processTurn, renderNudgeText, buildCompressSystemPrompt, isAcpState } from "./switchman.acp.index.js";
+import { resolveAcpConfig, processTurn, renderNudgeText, buildCompressSystemPrompt, isAcpState, pickCompressToolFromMap } from "./switchman.acp.index.js";
 import { journalTurn, completeTurn, ledgerOf, systemTextOf } from "./switchman.turns.js";
-
-function prefixOf(name) {
-  const at = name.lastIndexOf("__");
-  return at >= 0 ? name.slice(0, at + 2) : "";
-}
 
 /**
  * 请求声明的那组工具是不是本内核的这一套：compress 加上至少一个同前缀的同伴
@@ -33,11 +29,7 @@ function prefixOf(name) {
  * 别的插件完全可能有一个压缩文件用的 compress。
  */
 export function pickCompressTool(tools) {
-  const c = tools && tools.compress;
-  if (!c) return null;
-  const p = prefixOf(c);
-  const mate = [tools.decompress, tools.acp_status, tools.search_context].some((n) => n && prefixOf(n) === p);
-  return mate ? c : null;
+  return pickCompressToolFromMap(tools);
 }
 
 /** 会话标识：magpie 给的 ctx.session，退一步用 metadata.user_id 里的 session_id */
@@ -124,8 +116,9 @@ export function runSummaryRequest(args) {
   const config = resolveAcpConfig(o.acp);
   const sessionsRoot = resolveSessionsDir(o.sessionsDir, o.archiveDir);
 
-  // —— 2. CCR 折叠：先把超长工具结果换成占位符 ——
-  const plan = planRequest(body, protocol, ctx.model, o);
+  // —— 2. CCR 折叠：摘要模式下默认关闭（o.ccrInSummaries = false），避免原地替换历史中段的单条工具结果
+  // 反复击穿 Anthropic / Copilot 等断点缓存；仅显式开启 ccrInSummaries 时才先跑 CCR 再算摘要 ——
+  const plan = o.ccrInSummaries ? planRequest(body, protocol, ctx.model, o) : null;
   let folded = 0;
   const ccrApplied = []; // 这个请求里生效的 CCR 折叠（归档 ref、原文 token）；其中哪些是这一步新折的，由 journalTurn 比对上一步判定
   let original = null; // CCR 改写前的核心消息：只为取稳定的消息 id
@@ -184,6 +177,17 @@ export function runSummaryRequest(args) {
   // 每步明细要用「处理前 / 处理后」的活动块差分出这一步发生的事（新块、蒸馏、展开）
   const before = ledgerOf(state);
   const usage = sess && sess.usage && typeof sess.usage.input === "number" ? sess.usage : null;
+  // 协议级 tool_choice 400 自动熔断：若上一次我们刚对完全相同的历史序列（ids）设置了强制 tool_choice，
+  // 而本轮又以一模一样的 ids 重试且未建块，说明上游拒绝了强制 tool_choice（如 HTTP 400），本会话自动降级为纯强制提示
+  const idsSig = hash64(ids.join("\n"));
+  let metaChanged = false;
+  if (!sidecar && state.meta && state.meta.pendingForcedToolChoice) {
+    if (state.meta.pendingForcedToolChoice === idsSig) {
+      state.meta.toolChoiceUnsupported = true;
+    }
+    delete state.meta.pendingForcedToolChoice;
+    metaChanged = true;
+  }
   const result = processTurn({
     messages: cores,
     state,
@@ -197,13 +201,20 @@ export function runSummaryRequest(args) {
   const nudge = result.view.find((v) => v.synthetic === "nudge");
   const promptText = buildCompressSystemPrompt(tools);
   const nudgeText = nudge ? renderNudgeText(result.decision, { toolName: compressTool, protocol, prompts: result.decision.prompts }).text : "";
-  const out = PROTO.applyViewOf(protocol, body, cores, slots, result.view, { systemText: promptText, nudgeText });
+  const forceToolName = !sidecar && nudge && result.decision.forceToolChoice ? compressTool : null;
+  const thinkingBlocksForceTool = protocol === "anthropic" && !!(body.thinking && typeof body.thinking === "object" && body.thinking.type !== "disabled");
+  const appliedForceTool = !!(forceToolName && !thinkingBlocksForceTool);
+  if (appliedForceTool && !sidecar) {
+    state.meta.pendingForcedToolChoice = idsSig;
+    metaChanged = true;
+  }
+  const out = PROTO.applyViewOf(protocol, body, cores, slots, result.view, { systemText: promptText, nudgeText, forceToolName });
 
-  // —— 5. 落盘：侧路请求不动主会话；主线有新消息、内核改了状态、补基线、或是新会话才写 ——
+  // —— 5. 落盘：侧路请求不动主会话；主线有新消息、内核改了状态、补基线、或熔断标记变化时写盘 ——
   if (!sidecar) {
     const fresh = !sess || !sameIds(sess.order, ids);
     const needToolsBaseline = sess && (!sess.meta || !sess.meta.toolsBytes) && toolsStats.bytes > 0;
-    if (fresh || result.changed || needToolsBaseline) {
+    if (fresh || result.changed || needToolsBaseline || metaChanged) {
       saveSession(sessionsRoot, key, {
         state,
         cores,
@@ -279,6 +290,8 @@ export function runSummaryRequest(args) {
       blocks: d.activeBlocks.length,
       nudge: nudge ? d.tier : null,
       nudgeReason: d.reason,
+      nudgeAttempts: nudge ? d.attempts || 1 : 0,
+      forcedToolChoice: appliedForceTool,
       messages: cores.length,
       viewMessages: PROTO.messageCountOf(protocol, out),
       ms: 0,
@@ -323,7 +336,11 @@ export function formatSummaryLog(info) {
   if (info.t3 > 0) parts.push(`T3 ${fmtK(info.t3)}`);
   parts.push(`blocks ${info.blocks}`);
   if (info.folded > 0) parts.push(`ccr ${info.folded}`);
-  parts.push(info.nudge ? `nudge T${info.nudge}` : "nudge -");
+  parts.push(
+    info.nudge
+      ? `nudge T${info.nudge}${info.nudgeAttempts > 1 ? "#" + info.nudgeAttempts : ""}${info.forcedToolChoice ? " [tool_choice]" : ""}`
+      : "nudge -",
+  );
   if (info.generation !== "continue") parts.push(info.generation);
   parts.push(`${info.messages}→${info.viewMessages} msgs`, `${info.ms}ms`);
   return "[acp] " + parts.join(" · ");

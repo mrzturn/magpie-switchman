@@ -45,13 +45,25 @@ export function statusText(input) {
   lines.push(`Compression ops: ${state.stats.compressionCount}  ·  nudges shown: ${state.nudge.compressionNudges || 0}`);
   if (decision) {
     const d = decision;
+    const statusLabel = d.overdue
+      ? `MANDATORY OVERDUE (T${d.tier}, attempt #${d.attempts})`
+      : d.shouldInject
+        ? `MANDATORY DUE NOW (T${d.tier})`
+        : state.nudge && state.nudge.pendingTier
+          ? `MANDATORY PENDING (T${state.nudge.pendingTier}, attempt #${state.nudge.pendingAttempts || 1})`
+          : "not due";
     lines.push(
-      `Nudge: ${d.shouldInject ? "due now (T" + d.tier + ")" : "not due"} — growth since last anchor ${formatK(Math.max(0, d.growthSinceReference))} / ${formatK(d.growthFloor)} tok` +
+      `Nudge: ${statusLabel} — growth since last anchor ${formatK(Math.max(0, d.growthSinceReference))} / ${formatK(d.growthFloor)} tok` +
         ` · T1 pending ${formatK(d.breakdown.t1Eff)} / ${formatK(d.tierThresholds[1])}`,
     );
   }
   const notes = [];
-  if (ranges.compressible.length > 0) {
+  if (ranges.frontier && (!input.config || input.config.appendOnly !== false)) {
+    const f = ranges.frontier;
+    const small = f.chars < (input.config ? input.config.minCompressRange : 5000) ? "  [too small alone]" : "";
+    notes.push("FRONTIER (append-only mandatory range — must fold entire span):");
+    notes.push(rangeLine(f) + small);
+  } else if (ranges.compressible.length > 0) {
     notes.push("COMPRESSIBLE RANGES (oldest first):");
     for (const r of ranges.compressible.slice(0, 12)) notes.push(r.chars < (input.config ? input.config.minCompressRange : 5000) ? rangeLine(r) + "  [too small alone]" : rangeLine(r));
     if (ranges.compressible.length > 12) notes.push(`… ${ranges.compressible.length - 12} more`);

@@ -22,6 +22,9 @@ export function initialAcpState() {
       lastPerMessageNudgeTokens: 0,
       lastNudgeShownTokens: 0,
       lastShownByTier: {},
+      // 强制挂起锁：触发折叠后在未完成建块前持续保持非空，防止模型无视提示后上下文继续飙升
+      pendingTier: null,
+      pendingAttempts: 0,
     },
     stats: { tokensCompressed: 0, compressionCount: 0 },
     usage: null,

@@ -114,11 +114,19 @@ export function processTurn(input) {
   decision.breakdown.summaries = built.breakdown.summaries;
   decision.breakdown.text = built.breakdown.text + built.breakdown.reasoning;
   decision.compressibleRanges = ranges.compressible;
+  decision.frontier = ranges.frontier || null;
   decision.protectedRanges = built.protectedRanges;
   decision.activeBlocks = activeBlocks(state);
   decision.prompts = resolvePrompts(config);
 
-  // 盖戳：整体锚点 + 该层的锚点
+  // 若挂起锁对应的层已无可折目标（例如已通过外部或展开调整），及时清除挂起锁
+  if (!decision.shouldInject && state.nudge.pendingTier) {
+    state.nudge.pendingTier = null;
+    state.nudge.pendingAttempts = 0;
+    changed = true;
+  }
+
+  // 盖戳：整体锚点 + 该层的锚点 + 强制挂起锁
   if (decision.shouldInject && input.injectNudge !== false) {
     stampNudgeShown(state, tokenCount, decision.tier);
     changed = true;

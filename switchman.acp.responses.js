@@ -167,6 +167,9 @@ export function responsesApplyView(body, cores, slots, view, extra) {
   if (typeof (extra && extra.systemText) === "string" && extra.systemText !== "") {
     out.instructions = typeof out.instructions === "string" && out.instructions !== "" ? out.instructions + "\n\n" + extra.systemText : extra.systemText;
   }
+  if (extra && typeof extra.forceToolName === "string" && extra.forceToolName !== "") {
+    out.tool_choice = { type: "function", name: extra.forceToolName };
+  }
   return out;
 }
 

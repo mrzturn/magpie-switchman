@@ -9,7 +9,8 @@ import { assertStillValid } from "./structure.js";
 
 const LIMIT = 500000;
 const COMPRESS = "mcp__plugin_switchman_switchman-zcode__compress";
-const CONFIG = resolveAcpConfig({ preserveRecentMessages: 1, preserveRecentTokens: 0 });
+const CONFIG = resolveAcpConfig({ preserveRecentMessages: 1, preserveRecentTokens: 0, appendOnly: false });
+const APPEND_CONFIG = resolveAcpConfig({});
 const TURNS = 12;
 const script = [{ user: "q" }];
 for (let i = 0; i < TURNS; i++) script.push({ tool: "Bash", input: { command: "echo " + i }, result: toolText(400, "t" + i) });
@@ -66,10 +67,10 @@ const OPAQUE = {
 };
 
 /** 把第 first…last 轮（从 0 数）工具往返压成块，再带着 nudge 写回 */
-function fold(protocol, body, first, last) {
+function fold(protocol, body, first, last, cfg = CONFIG) {
   const { cores, slots } = toCore(protocol, body);
   const state = initialAcpState(); // 先过一遍 processTurn 给消息分配 ref（就地改 state）
-  const turn = (st) => processTurn({ messages: cores, state: st, config: CONFIG, limit: LIMIT, tokenCount: 100000, tokenCountSource: "usage", compressToolName: COMPRESS, injectNudge: false });
+  const turn = (st) => processTurn({ messages: cores, state: st, config: cfg, limit: LIMIT, tokenCount: 100000, tokenCountSource: "usage", compressToolName: COMPRESS, injectNudge: false });
   turn(state);
   const byRaw = state.messageRefs.byRaw;
   // 范围的起点落在第 first 轮的调用上（不透明的调用没有数字 ref，就退到它的结果上），终点落在第 last 轮的结果上
@@ -78,7 +79,8 @@ function fold(protocol, body, first, last) {
     result: byRaw[cores.find((c) => c.toolCallId === callId(protocol, i) && c.role !== "assistant").id],
   });
   const a0 = refsOf(first);
-  const a = applyCompression({ state, messages: cores, ranges: [{ startId: a0.call !== "BLOCKED" ? a0.call : a0.result, endId: refsOf(last).result, summary: "S".repeat(300) }], config: CONFIG, metaToolNames: new Set([COMPRESS]), callKey: "c_test", now: 1 });
+  const a = applyCompression({ state, messages: cores, ranges: [{ startId: a0.call !== "BLOCKED" ? a0.call : a0.result, endId: refsOf(last).result, summary: "S".repeat(300) }], config: cfg, metaToolNames: new Set([COMPRESS]), callKey: "c_test", now: 1 });
+  if (a.outcome !== "applied") return { out: null, applied: a.outcome, result: a.result };
   const out = applyViewOf(protocol, body, cores, slots, turn(a.state).view, { nudgeText: "NUDGE" });
   return { out, applied: a.outcome, result: a.result };
 }
@@ -129,4 +131,24 @@ for (const protocol of Object.keys(OPAQUE)) {
       for (let i = 1; i <= 8; i++) assert.equal(all.some((t) => t.includes("t" + i + " 000001")), false, "t" + i + " 应当被折掉");
     });
   }
+
+  test(`${protocol}：默认 appendOnly 全前沿折叠跳过不透明原子并覆盖到尾端`, () => {
+    const body = decorated();
+    // chat 的不透明内容在用户图片消息上，第 0 轮工具往返及其 reasoning_content 本身可折；
+    // 其余三协议第 0 轮工具往返带不透明载荷（图片/签名），被原位保留，前沿从第 1 轮开始。
+    const startTurn = protocol === "chat" ? 0 : 1;
+    const { out, applied, result } = fold(protocol, body, startTurn, 11, APPEND_CONFIG);
+    assert.equal(applied, "applied", result);
+    if (protocol === "chat") {
+      const images = (b) => OPAQUE.chat.collect(b).filter((x) => x.type === "image_url");
+      assert.deepEqual(images(out), images(body), "不透明图片消息原样保留");
+      assert.equal(hasPair(out, protocol, 0), false, "可折的第 0 轮已被前沿折掉");
+    } else {
+      assert.equal(hasPair(out, protocol, 0), true, "带不透明载荷的第 0 轮调用与结果成对保留");
+      assert.deepEqual(OPAQUE[protocol].collect(out), OPAQUE[protocol].collect(body));
+    }
+    assertStillValid(out, protocol, body);
+    const all = texts(out, protocol);
+    for (let i = startTurn; i <= 11; i++) assert.equal(all.some((t) => t.includes("t" + i + " 000001")), false, "t" + i + " 应当被折掉");
+  });
 }

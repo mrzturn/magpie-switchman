@@ -28,7 +28,7 @@ const DEFAULT_T3_GUIDANCE =
 // 每次调用 compress 都会让提供方的前缀缓存从折叠点起作废、把剩余历史重新计费一次，
 // 所以所有范围必须并进一次调用。这条提醒是静态的一行，不随范围数展开。
 export const ONE_CALL_HINT =
-  "ONE call, ONE string — fold every range you keep into a single compress call: one plain string holding one block per range ('m00150–m00220 topic' header line, then the summary). Ranges you still need can wait — they reappear in later nudges; never split the batch across separate calls.";
+  "MANDATORY APPEND-ONLY FOLD — ONE call, ONE string: call `compress` NOW as your ONLY tool call for this turn, covering the ENTIRE listed frontier range without gaps or leftover tail. Partial or skipped ranges will be rejected by the gateway.";
 // Anthropic 形态的请求容易让模型把摘要写成 <analysis>/<summary> 回复正文——那样没有工具调用，
 // 这一轮就结束了，会话停在原地。这条点名失败形态和要求的形状。
 const ANTHROPIC_LANE_NOTE =
@@ -141,6 +141,10 @@ export function decideNudge(input) {
     shouldInject: false,
     tier: null,
     reason: "idle",
+    mandatory: false,
+    overdue: false,
+    attempts: 0,
+    forceToolChoice: false,
     contextUsage: usage,
     growthSinceReference,
     nudgeGrowthTokens: step,
@@ -148,13 +152,37 @@ export function decideNudge(input) {
     tierThresholds,
     breakdown: { t1Eff, t2Pen, t3Pen, overLimit, emergencyOverride, growthSinceReference, escalationBand },
   };
-  const inject = (tier, reason) => {
+  const shouldForceTool = (attempts) => {
+    if (state.meta && state.meta.toolChoiceUnsupported) return false;
+    if (config.forceToolChoice === "always") return true;
+    if (config.forceToolChoice === "off") return false;
+    // 默认 "escalate"：第 1 轮不改 tool_choice 以保全本轮前缀缓存，模型未执行则第 2 轮起物理强锁 compress
+    return attempts >= 2;
+  };
+  const inject = (tier, reason, overdue) => {
+    const attempts = overdue ? (st.pendingAttempts || 0) + 1 : 1;
     decision.shouldInject = true;
     decision.tier = tier;
     decision.reason = reason;
+    decision.mandatory = true;
+    decision.overdue = !!overdue;
+    decision.attempts = attempts;
+    decision.forceToolChoice = shouldForceTool(attempts);
   };
 
-  if (pressure) {
+  // —— 0. 强制挂起锁：上一轮已触发折叠但模型未执行，本轮立刻继续强制追打，绝不等下一个增长门 ——
+  const pendingTier = st.pendingTier;
+  const pendingHasTarget =
+    (pendingTier === 1 && t1Eff > 0) ||
+    (pendingTier === 2 && config.tiersEnabled && tiers[2].count > 0) ||
+    (pendingTier === 3 && config.tiersEnabled && tiers[3].count > 0);
+  if (pendingTier && pendingHasTarget) {
+    inject(
+      pendingTier,
+      `mandatory-overdue T${pendingTier} (attempt #${(st.pendingAttempts || 0) + 1}, pending ${tiers[pendingTier].pending})`,
+      true,
+    );
+  } else if (pressure) {
     if (pressureDeferredNoSample) {
       decision.reason = "pressure-deferred-no-usage-sample";
     } else {
@@ -168,18 +196,18 @@ export function decideNudge(input) {
         }
       }
       if (best !== null && bestPending >= minPressureBenefit) {
-        inject(best, best === 1 ? `T1 effective ${t1Eff} >= pressure benefit ${minPressureBenefit}` : `T${best} distill: pending ${bestPending} >= pressure benefit ${minPressureBenefit}`);
+        inject(best, best === 1 ? `T1 effective ${t1Eff} >= pressure benefit ${minPressureBenefit}` : `T${best} distill: pending ${bestPending} >= pressure benefit ${minPressureBenefit}`, false);
       } else {
         decision.reason = `pressure-no-benefit: max pending ${bestPending} < ${minPressureBenefit}`;
       }
     }
   } else if (growthReady) {
     if (t1Eff >= tierThresholds[1]) {
-      inject(1, `T1 effective ${t1Eff} >= ${tierThresholds[1]}, growth ${growthSinceReference}`);
+      inject(1, `T1 effective ${t1Eff} >= ${tierThresholds[1]}, growth ${growthSinceReference}`, false);
     } else if (config.tiersEnabled && (t2CountReady || (t2Pen >= tierThresholds[2] && t2Pen > t1Eff)) && cadenceMet(2)) {
-      inject(2, `T2 distill ready: ${tiers[2].count} tier-1 blocks (${t2Pen} tokens)`);
+      inject(2, `T2 distill ready: ${tiers[2].count} tier-1 blocks (${t2Pen} tokens)`, false);
     } else if (config.tiersEnabled && (t3CountReady || (t3Pen >= tierThresholds[3] && t3Pen > t2Pen && t3Pen > t1Eff)) && cadenceMet(3)) {
-      inject(3, `T3 condense ready: ${tiers[3].count} tier-2 blocks (${t3Pen} tokens)`);
+      inject(3, `T3 condense ready: ${tiers[3].count} tier-2 blocks (${t3Pen} tokens)`, false);
     }
   }
 
@@ -192,7 +220,7 @@ export function decideNudge(input) {
     if (t2ok || t3ok) {
       escalationBand = true;
       decision.breakdown.escalationBand = true;
-      inject(t3ok && t3Pen >= t2Pen ? 3 : 2, `escalation-band T${t3ok && t3Pen >= t2Pen ? 3 : 2} distill`);
+      inject(t3ok && t3Pen >= t2Pen ? 3 : 2, `escalation-band T${t3ok && t3Pen >= t2Pen ? 3 : 2} distill`, false);
     }
   }
   decision.tiers = tiers;
@@ -310,10 +338,11 @@ export function renderNudgeText(decision, options) {
   // 与 bili 一致：这条附注只对 Anthropic 形态的协议附带（见 ANTHROPIC_LANE_NOTE 的说明），其它协议不附带
   const laneNote = opts.protocol === "anthropic" ? say(ANTHROPIC_LANE_NOTE) : null;
   const isEmergency = !!(decision.breakdown && (decision.breakdown.emergencyOverride || decision.breakdown.overLimit));
+  const isOverdue = !!decision.overdue;
+  const attempts = decision.attempts || 1;
   const philosophy = prompts.compressPhilosophy;
-  const head = "This is an efficiency nudge to compress early and keep context lean — not an overflow warning. A separate, stronger alert will appear if the context is actually full.\n\n" + philosophy;
-
   const rules = say(prompts.howToCompressRules);
+
   if (decision.tier !== null && decision.tier >= 2) {
     const isT2 = decision.tier === 2;
     const targets = decision.tiers ? decision.tiers[decision.tier].targetBlocks : [];
@@ -321,20 +350,23 @@ export function renderNudgeText(decision, options) {
     const startId = targets.length > 0 ? targets[0].blockId : "b1";
     const endId = targets.length > 0 ? targets[targets.length - 1].blockId : "b5";
     const triggerLine = isEmergency
-      ? `[EMERGENCY — TIER ${decision.tier} ${isT2 ? "DISTILLATION" : "CONDENSATION"}] Context limit reached — distill NOW into a denser summary to reclaim tokens.`
-      : `[TIER ${decision.tier} ${isT2 ? "DISTILLATION" : "CONDENSATION"} TRIGGER]`;
+      ? `[EMERGENCY — MANDATORY TIER ${decision.tier} ${isT2 ? "DISTILLATION" : "CONDENSATION"}] Context limit reached — STOP other tool calls and distill NOW.`
+      : isOverdue
+        ? `[MANDATORY TIER ${decision.tier} ${isT2 ? "DISTILLATION" : "CONDENSATION"} OVERDUE — ATTEMPT #${attempts}] You skipped the previous mandatory compression. STOP all other tool calls and execute this distillation NOW.`
+        : `[MANDATORY — TIER ${decision.tier} ${isT2 ? "DISTILLATION" : "CONDENSATION"} TRIGGER] STOP other tool calls for this turn and distill NOW.`;
     const guidance = isT2 ? DEFAULT_T2_GUIDANCE : DEFAULT_T3_GUIDANCE;
     return {
-      voice: isEmergency ? "emergency" : "gentle",
+      voice: isEmergency || isOverdue ? "emergency" : "mandatory",
       text: compact([
-        head,
+        triggerLine,
+        "",
+        philosophy,
         "",
         breakdownStr,
         "",
-        triggerLine,
         guidance,
         blockList,
-        `${toolName}({ content: "${startId}–${endId} optional topic\\nsummary markdown..." })`,
+        `REQUIRED CALL NOW: ${toolName}({ content: "${startId}–${endId} optional topic\\nsummary markdown..." })`,
         "",
         rules,
         "",
@@ -346,23 +378,34 @@ export function renderNudgeText(decision, options) {
         .join("\n"),
     };
   }
+
+  const frontier = decision.compressibleRanges && decision.compressibleRanges.length > 0 ? decision.compressibleRanges[0] : null;
+  const exactRange = frontier ? `${frontier.startRef}–${frontier.endRef}` : null;
+  const directive = exactRange
+    ? `REQUIRED ACTION THIS TURN:\n` +
+      `1. STOP all other tool calls, file edits, and normal replies for this turn.\n` +
+      `2. Call \`${toolName}\` NOW as your SOLE tool call, covering the ENTIRE append-only frontier range \`${exactRange}\` (all content after the system prompt and existing fixed blocks — NO gaps, NO partial range, NO leftover tail).\n` +
+      `3. Exact call shape: ${toolName}({ content: "${exactRange} <short topic>\\n<self-contained summary markdown>" })\n` +
+      `4. Partial or skipped ranges will be REJECTED. Once \`${toolName}\` succeeds, immediately resume the task from the summary.`
+    : say(ONE_CALL_HINT);
+
   if (isEmergency) {
     return {
       voice: "emergency",
       text: compact([
-        "⚠️ Context limit reached — compress now. Prioritize consumed tool outputs.\n\n" + philosophy,
+        "⚠️ [EMERGENCY — MANDATORY COMPRESSION REQUIRED] Context limit reached — compress the ENTIRE frontier NOW before any other action.\n\n" + philosophy,
         "",
         breakdownStr,
         "",
-        rules,
-        "",
-        "Only use IDs from visible messages above. Compress older work first.",
+        directive,
         "",
         rangesStr,
         blockMapStr ? "" : null,
         blockMapStr || null,
         "",
-        ONE_CALL_HINT,
+        rules,
+        "",
+        say(ONE_CALL_HINT),
         "",
         laneNote,
       ])
@@ -370,20 +413,29 @@ export function renderNudgeText(decision, options) {
         .join("\n"),
     };
   }
+
+  const banner = isOverdue
+    ? `⚠️ [MANDATORY COMPRESSION OVERDUE — ATTEMPT #${attempts}] Compression is REQUIRED immediately — do NOT ignore or defer again. Context will keep growing and invalidate prompt cache until you complete this fold.`
+    : `[MANDATORY COMPRESSION REQUIRED] Compression threshold reached — execute append-only full-frontier summarization NOW to preserve prompt cache.`;
+
   return {
-    voice: "gentle",
+    voice: isOverdue ? "emergency" : "mandatory",
     text: compact([
-      head,
+      banner,
+      "",
+      philosophy,
       "",
       breakdownStr,
       "",
-      rules,
+      directive,
       "",
       rangesStr,
       blockMapStr ? "" : null,
       blockMapStr || null,
       "",
-      `💡 If you compress, fold the ranges you keep in ONE call — ONE plain string holding every range, each block starting with its 'mNNNNN–mNNNNN topic' header line. Ranges the task still needs can wait — they reappear in later nudges.`,
+      rules,
+      "",
+      say(ONE_CALL_HINT),
       "",
       laneNote,
     ])
@@ -392,13 +444,15 @@ export function renderNudgeText(decision, options) {
   };
 }
 
-/** 注入 nudge 时盖的戳：整体锚点 + 该层的锚点 */
+/** 注入强制折叠提示时盖的戳：置上挂起锁（直到建块成功才清除），同时记录锚点与次数 */
 export function stampNudgeShown(state, tokenCount, tier) {
   state.nudge.lastNudgeShownTokens = tokenCount;
   const byTier = state.nudge.lastShownByTier || {};
   byTier[tier] = tokenCount;
   state.nudge.lastShownByTier = byTier;
   state.nudge.compressionNudges = (state.nudge.compressionNudges || 0) + 1;
+  state.nudge.pendingTier = tier;
+  state.nudge.pendingAttempts = (state.nudge.pendingAttempts || 0) + 1;
 }
 
 /**

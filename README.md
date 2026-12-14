@@ -142,8 +142,10 @@ magpie 先跑 Bun 钩子、再跑同步中间件。两边调用**同一个纯函
 
 ### 结构与安全
 
-- **原子**：工具调用与它的结果、推理块与它后面的正文，永远一起折或一起留。范围会先向外扩到原子边界。
-- **保护区**：结尾至少 3 条消息、且累计 5,000 token 以内的内容不动；用户最后一条消息、首条消息从不折。范围碰到保护区会被截断到它之前，并在回执里说明。
+- **前沿追加与缓存保护**：默认启用 `appendOnly: true`（且 `preserveRecentMessages: 0` / `preserveRecentTokens: 0`），每次 T1 折叠必须严格追加在「系统提示 + 固定前缀 + 已有固定块」之后、并覆盖其后的**全部**可压缩前沿——拒绝跳空、拒绝前插、拒绝在块后留下未压缩尾巴，确保已有前缀逐字节不变、Prompt Cache 不失效。
+- **强制追打与协议级升级**：触发压缩后进入挂起锁（`pendingTier`），首轮仅注入 `[MANDATORY COMPRESSION REQUIRED]` 指令而不改 `tool_choice` 以保本轮缓存命中；若模型未执行，次轮起立即每轮追打 `[MANDATORY COMPRESSION OVERDUE]` 并按 `forceToolChoice: "escalate"` 升级协议级强制调用 `compress`（Anthropic 开启 `thinking` 时自动跳过避免 400；其它不支持的上游遇到重试时自动熔断回退）。
+- **摘要模式关闭原地 CCR**：`ccrInSummaries` 默认为 `false`（且同步中间件对含摘要工具的请求直接旁路），避免工具结果离开新鲜区时反复原地改写消息体打穿 Prompt Cache。
+- **原子**：工具调用与它的结果、推理块与它后面的正文，永远一起折或一起留。范围会先向外扩到原子边界；含图片、签名或受保护首条消息的不可折原子会原位保留，前沿自动跨过它们。
 - **必须更省**：原文不足 5,000 字符的范围被拒绝；摘要过短（< 50 字符）或过长（> 20,000）被拒绝，并逐条给出原因。
 - **旧的 compress 调用**：摘要已经在块里渲染了，视图里旧的调用参数换成一行短指针（范围头那一行保留，模型照着最近的例子写新调用）；最新一次成功的原样保留（它的回执是模型确认压缩成功的依据）。照抄这行指针再调一次会被直接拒绝，并说明原因。
 - **历史被重写**（客户端自己压缩过、用户回退或分叉）：旧的 ref 全部作废，会话状态从头建立。
@@ -203,7 +205,8 @@ ZCode 安装插件时是把它**拷贝**进自己的缓存目录，没法靠相�
 | `logUsage` | `true` | 回复里带 usage 时，对照"估算 vs 实际"再打一行 |
 | `gatewayTimeoutMs` | `10000` | Bun 钩子的预算（magpie 限制在 100–30000） |
 | `summaries` | `true` | 摘要压缩：请求声明了 `compress` 及同前缀的同伴工具时启用；`false` 完全关闭 |
-| `acp` | `{}` | 传给摘要内核的配置覆盖，键名见 `switchman.acp.config.js`（`growthFloor`、`preserveRecentMessages`、`tiersEnabled`…） |
+| `ccrInSummaries` | `false` | 摘要模式下是否仍先做原地 CCR 工具结果折叠；默认关闭，防止新鲜区边界改写打穿 Prompt Cache |
+| `acp` | `{}` | 传给摘要内核的配置覆盖，键名见 `switchman.acp.config.js`（`appendOnly`、`forceToolChoice`、`growthFloor`、`preserveRecentMessages`、`tiersEnabled`…） |
 | `sessionsDir` | `""` | 会话数据目录（状态、消息库、usage）；空 = 与归档目录并列的 `sessions/` |
 | `kernelDir` | `""` | 内核发布目录（客户端插件从这里加载内核）；空 = 与归档目录并列的 `kernel/` |
 | `sessionMaxAgeDays` | `7` | 多少天没活动的会话数据会被清理；`0` = 永久保留 |

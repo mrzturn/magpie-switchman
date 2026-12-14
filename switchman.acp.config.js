@@ -31,9 +31,18 @@ export const ACP_DEFAULTS = {
   tier2Trigger: 1000,
   tier3Trigger: 2000,
 
-  // 软保护区：结尾至少这么多条消息，且累计到这么多 token 为止
-  preserveRecentMessages: 3,
-  preserveRecentTokens: 5000,
+  // 软保护区：默认关闭（0），让每次 T1 折叠覆盖「系统提示词 + 已有固定块」之后的全部可折内容，
+  // 块后不留未压缩尾巴，避免前缀缓存被中间插入的摘要块整体打穿；若需留尾可显式配大。
+  preserveRecentMessages: 0,
+  preserveRecentTokens: 0,
+
+  // 严格前沿追加：T1 折叠只能从最后一个固定块之后紧接着向尾端全量覆盖，禁止跳空、前插或局部截尾
+  appendOnly: true,
+  // 强制折叠时的协议级 tool_choice 策略：
+  //   "escalate"（默认）首轮走强制指令（保本轮前缀缓存），若模型未执行则次轮升级协议级强锁 compress（带 400 自动熔断）
+  //   "always"          触发当轮即启用协议级 tool_choice 强锁
+  //   "off"             仅靠强制指令与每轮持续追打，不改 tool_choice
+  forceToolChoice: "escalate",
 
   // 一次折叠的硬门槛（字符数）与摘要长度（字符数）
   minCompressRange: 5000,
@@ -52,6 +61,10 @@ function num(v, def, lo, hi) {
   const n = typeof v === "number" ? v : typeof v === "string" && v.trim() !== "" ? Number(v) : NaN;
   if (typeof n !== "number" || !isFinite(n)) return def;
   return n < lo ? lo : n > hi ? hi : n;
+}
+
+function str(v, def, allowed) {
+  return typeof v === "string" && allowed.indexOf(v) >= 0 ? v : def;
 }
 
 /** 把用户配置合并到默认值上，每项都夹到合理区间（写错退回默认，绝不抛错） */
@@ -75,6 +88,8 @@ export function resolveAcpConfig(raw) {
     tier3Trigger: Math.round(num(r.tier3Trigger, D.tier3Trigger, 1, 1000000)),
     preserveRecentMessages: Math.round(num(r.preserveRecentMessages, D.preserveRecentMessages, 0, 1000)),
     preserveRecentTokens: Math.round(num(r.preserveRecentTokens, D.preserveRecentTokens, 0, 100000000)),
+    appendOnly: typeof r.appendOnly === "boolean" ? r.appendOnly : D.appendOnly,
+    forceToolChoice: str(r.forceToolChoice, D.forceToolChoice, ["escalate", "always", "off"]),
     minCompressRange: Math.round(num(r.minCompressRange, D.minCompressRange, 0, 100000000)),
     maxSummaryLength: Math.round(num(r.maxSummaryLength, D.maxSummaryLength, 200, 1000000)),
     minSummaryLength: Math.round(num(r.minSummaryLength, D.minSummaryLength, 0, 10000)),

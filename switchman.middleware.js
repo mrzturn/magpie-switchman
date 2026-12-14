@@ -11,6 +11,7 @@
 import { resolveOptions } from "./switchman.options.js";
 import { planRequest, scopeFor } from "./switchman.plan.js";
 import { applyPlan } from "./switchman.kernel.js";
+import { hasSummaryTools } from "./switchman.acp.tools.js";
 
 // 只订阅带 usage 的流事件：拿真实的输入 token 数回看估算准不准。
 // 这两个事件每个请求各出现一次，声明了名单后 magpie 不会为别的事件调用本中间件。
@@ -32,6 +33,10 @@ export function onRequest(body, ctx) {
     const o = resolveOptions(ctx.options);
     const protocol = scopeFor(o, ctx.protocol, ctx.agent);
     if (protocol === null) return;
+
+    // 摘要模式下由 Bun 钩子全权接管视图与压缩：同步中间件必须旁路，
+    // 绝不对已经过摘要/nudge 改写的请求体二次跑 CCR 折叠，避免新鲜区随 nudge 抖动反复打穿前缀缓存
+    if (o.summaries !== false && hasSummaryTools(body, protocol)) return;
 
     const t0 = nowMs();
     const plan = planRequest(body, ctx.protocol, ctx.model, o);
