@@ -49,6 +49,7 @@
     "switchman.acp.responses.js",
     "switchman.acp.rules.js",
     "switchman.acp.state.js",
+    "switchman.acp.thinking.js",
     "switchman.acp.tools.js",
     "switchman.acp.view.js",
     "switchman.acp.wire.js",

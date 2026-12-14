@@ -49,6 +49,15 @@ export const ACP_DEFAULTS = {
   //   "off"             仅靠强制指令与每轮持续追打，不改 tool_choice
   forceToolChoice: "escalate",
 
+  // 折叠轮的思考等级：带强制压缩指令的那一轮只要求写摘要，不值得按任务档位长思考（写摘要的草稿本来就
+  // 会原样写进调用参数，思考越长越浪费）。只在带 nudge 的那一轮生效，只改请求体里已有的思考参数：
+  //   "low"（默认）  降到低档（Anthropic：output_config.effort 或 reasoning.effort 降为 low、budget_tokens 降到
+  //                  LOW_THINKING_BUDGET；Chat：reasoning_effort low；Responses：reasoning.effort low；
+  //                  Gemini：thinkingLevel low、thinkingBudget 降到低档）。请求里只有开关、没有档位时退到关闭
+  //   "off"          该轮关闭思考（上游返回 400 时按 toolChoiceUnsupported 的判法自动熔断，本会话不再改）
+  //   "keep"         不动请求里的思考参数
+  compressThinking: "low",
+
   // 一次折叠的硬门槛（字符数）与摘要长度（字符数）
   minCompressRange: 5000,
   maxSummaryLength: 20000,
@@ -96,6 +105,7 @@ export function resolveAcpConfig(raw) {
     preserveRecentTokens: Math.round(num(r.preserveRecentTokens, D.preserveRecentTokens, 0, 100000000)),
     appendOnly: typeof r.appendOnly === "boolean" ? r.appendOnly : D.appendOnly,
     forceToolChoice: str(r.forceToolChoice, D.forceToolChoice, ["escalate", "always", "off"]),
+    compressThinking: str(r.compressThinking, D.compressThinking, ["low", "off", "keep"]),
     minCompressRange: Math.round(num(r.minCompressRange, D.minCompressRange, 0, 100000000)),
     maxSummaryLength: Math.round(num(r.maxSummaryLength, D.maxSummaryLength, 200, 1000000)),
     minSummaryLength: Math.round(num(r.minSummaryLength, D.minSummaryLength, 0, 10000)),

@@ -21,6 +21,7 @@ import * as PROTO from "./switchman.acp.protocols.js";
 import { resolveSessionsDir, sessionKeyOf, loadSession, saveSession, saveUsage, compareHistory, resetSession, collectSessionGarbage, initialAcpState } from "./switchman.session.js";
 import { ensureKernelPublished, resolveKernelRoot } from "./switchman.kernel-publish.js";
 import { resolveAcpConfig, processTurn, renderNudgeText, buildCompressSystemPrompt, isAcpState, pickCompressToolFromMap } from "./switchman.acp.index.js";
+import { applyCompressThinking, thinkingShapeOf } from "./switchman.acp.thinking.js";
 import { journalTurn, completeTurn, ledgerOf, systemTextOf } from "./switchman.turns.js";
 
 /**
@@ -188,6 +189,14 @@ export function runSummaryRequest(args) {
     delete state.meta.pendingForcedToolChoice;
     metaChanged = true;
   }
+  // 折叠轮降思考的 400 自动熔断：判法同上——改过思考参数后以一模一样的 ids 重试，说明上游不认
+  if (!sidecar && state.meta && state.meta.pendingThinkingChange) {
+    if (state.meta.pendingThinkingChange === idsSig) {
+      state.meta.thinkingUnsupported = true;
+    }
+    delete state.meta.pendingThinkingChange;
+    metaChanged = true;
+  }
   const result = processTurn({
     messages: cores,
     state,
@@ -202,6 +211,16 @@ export function runSummaryRequest(args) {
   const promptText = buildCompressSystemPrompt(tools);
   const nudgeText = nudge ? renderNudgeText(result.decision, { toolName: compressTool, protocol, prompts: result.decision.prompts }).text : "";
   const forceToolName = !sidecar && nudge && result.decision.forceToolChoice ? compressTool : null;
+  // 折叠轮（带 nudge 的那一轮）降思考：只要求写摘要，不值得按任务档位长思考。Anthropic 要先关掉 thinking
+  // 才允许协议级 tool_choice 强锁，所以这一步必须排在 thinkingBlocksForceTool 之前
+  const thinkingMode = !sidecar && nudge && !state.meta.thinkingUnsupported && config.compressThinking !== "keep" ? config.compressThinking : null;
+  const thinkingChanged = thinkingMode ? applyCompressThinking(protocol, body, thinkingMode) : [];
+  // 想降却没降（请求里没有可改的思考参数，或本来就是低档）：把请求里的思考参数概况带进日志
+  const thinkingNote = thinkingMode && thinkingChanged.length === 0 ? "n/a(" + thinkingShapeOf(protocol, body) + ")" : null;
+  if (thinkingChanged.length > 0) {
+    state.meta.pendingThinkingChange = idsSig;
+    metaChanged = true;
+  }
   const thinkingBlocksForceTool = protocol === "anthropic" && !!(body.thinking && typeof body.thinking === "object" && body.thinking.type !== "disabled");
   const appliedForceTool = !!(forceToolName && !thinkingBlocksForceTool);
   if (appliedForceTool && !sidecar) {
@@ -292,6 +311,7 @@ export function runSummaryRequest(args) {
       nudgeReason: d.reason,
       nudgeAttempts: nudge ? d.attempts || 1 : 0,
       forcedToolChoice: appliedForceTool,
+      thinking: thinkingNote ? [thinkingNote] : thinkingChanged,
       messages: cores.length,
       viewMessages: PROTO.messageCountOf(protocol, out),
       ms: 0,
@@ -338,7 +358,9 @@ export function formatSummaryLog(info) {
   if (info.folded > 0) parts.push(`ccr ${info.folded}`);
   parts.push(
     info.nudge
-      ? `nudge T${info.nudge}${info.nudgeAttempts > 1 ? "#" + info.nudgeAttempts : ""}${info.forcedToolChoice ? " [tool_choice]" : ""}`
+      ? `nudge T${info.nudge}${info.nudgeAttempts > 1 ? "#" + info.nudgeAttempts : ""}${info.forcedToolChoice ? " [tool_choice]" : ""}${
+          info.thinking && info.thinking.length > 0 ? ` [thinking: ${info.thinking.join(",")}]` : ""
+        }`
       : "nudge -",
   );
   if (info.generation !== "continue") parts.push(info.generation);

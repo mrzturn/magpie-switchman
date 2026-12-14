@@ -144,6 +144,7 @@ magpie 先跑 Bun 钩子、再跑同步中间件。两边调用**同一个纯函
 
 - **前沿追加与缓存保护**：默认启用 `appendOnly: true` 并以 `preserveRecentSteps: 3` 保留结尾最近 3 步（一步 = 模型的一次输出：思考 + 工具调用 + 工具结果，其间的用户消息一并留下），每次 T1 折叠必须严格追加在「系统提示 + 固定前缀 + 已有固定块」之后、并覆盖其后直到保护尾起点的**全部**可压缩前沿——拒绝跳空、拒绝前插、拒绝在保护尾之前留下未压缩内容，确保已有前缀逐字节不变；保护尾本身的前缀缓存会在每次折叠时失效一次（保留最近几步的固有开销，配 `preserveRecentSteps: 0` 可关）。
 - **强制追打与协议级升级**：触发压缩后进入挂起锁（`pendingTier`），首轮仅注入 `[MANDATORY COMPRESSION REQUIRED]` 指令而不改 `tool_choice` 以保本轮缓存命中；若模型未执行，次轮起立即每轮追打 `[MANDATORY COMPRESSION OVERDUE]` 并按 `forceToolChoice: "escalate"` 升级协议级强制调用 `compress`（Anthropic 开启 `thinking` 时自动跳过避免 400；其它不支持的上游遇到重试时自动熔断回退）。
+- **折叠轮降思考**：带强制压缩指令的那一轮只要求写摘要，按 `compressThinking: "low"`（默认）把请求里已有的思考参数降到低档（Anthropic 的 `output_config.effort` / `budget_tokens`、Chat 的 `reasoning_effort`、Responses 的 `reasoning.effort`、Gemini 的 `thinkingLevel` / `thinkingBudget`）；只有开关没有档位的模型（如 GLM 式 `thinking: { type: "enabled" }`）退到关闭。`"off"` 该轮直接关闭思考（Anthropic 关闭后协议级 `tool_choice` 强锁才可用），`"keep"` 不动。只改请求体里已有的字段、不动消息内容，所以不影响前缀缓存；上游不认改后的参数时按与 `tool_choice` 相同的判法自动熔断（同一条消息重试即回退，本会话不再改）。日志里折叠轮带 `[thinking: <改动的字段>]`，没降下来时记 `[thinking: n/a(<请求里的思考参数>)]`。
 - **摘要模式关闭原地 CCR**：`ccrInSummaries` 默认为 `false`（且同步中间件对含摘要工具的请求直接旁路），避免工具结果离开新鲜区时反复原地改写消息体打穿 Prompt Cache。
 - **原子**：工具调用与它的结果、推理块与它后面的正文，永远一起折或一起留。范围会先向外扩到原子边界；含图片、签名或受保护首条消息的不可折原子会原位保留，前沿自动跨过它们。
 - **必须更省**：原文不足 5,000 字符的范围被拒绝；摘要过短（< 50 字符）或过长（> 20,000）被拒绝，并逐条给出原因。
@@ -207,7 +208,7 @@ ZCode 安装插件时是把它**拷贝**进自己的缓存目录，没法靠相�
 | `gatewayTimeoutMs` | `10000` | Bun 钩子的预算（magpie 限制在 100–30000） |
 | `summaries` | `true` | 摘要压缩：请求声明了 `compress` 及同前缀的同伴工具时启用；`false` 完全关闭 |
 | `ccrInSummaries` | `false` | 摘要模式下是否仍先做原地 CCR 工具结果折叠；默认关闭，防止新鲜区边界改写打穿 Prompt Cache |
-| `acp` | `{}` | 传给摘要内核的配置覆盖，键名见 `switchman.acp.config.js`（`appendOnly`、`forceToolChoice`、`growthFloor`、`preserveRecentMessages`、`tiersEnabled`…） |
+| `acp` | `{}` | 传给摘要内核的配置覆盖，键名见 `switchman.acp.config.js`（`appendOnly`、`forceToolChoice`、`compressThinking`、`growthFloor`、`preserveRecentSteps`、`preserveRecentMessages`、`tiersEnabled`…） |
 | `sessionsDir` | `""` | 会话数据目录（状态、消息库、usage）；空 = 与归档目录并列的 `sessions/` |
 | `kernelDir` | `""` | 内核发布目录（客户端插件从这里加载内核）；空 = 与归档目录并列的 `kernel/` |
 | `sessionMaxAgeDays` | `7` | 多少天没活动的会话数据会被清理；`0` = 永久保留 |
