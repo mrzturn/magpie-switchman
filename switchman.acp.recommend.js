@@ -11,6 +11,7 @@
 import { activeBlocks, coveredMessageIds } from "./switchman.acp.state.js";
 import { countMessageTokens, isSynthetic, numericRefOf, refOf, isUnfoldableCore } from "./switchman.acp.message.js";
 import { BLOCKED_REF } from "./switchman.acp.refs.js";
+import { isTextToolCall } from "./switchman.acp.textcall.js";
 
 /** 用户回合起点处分段前，当前段至少要积累的原子数（仅 appendOnly = false 时使用） */
 const MIN_ATOMS_PER_SEGMENT = 3;
@@ -44,7 +45,8 @@ function inspectAtom(messages, state, start, end, covered, metaToolNames) {
     const m = messages[i];
     if (!m || isSynthetic(m)) continue;
     // 原子内含任一不可折核心或被 pinFirst/元工具标为 BLOCKED 的消息，整颗原子都不可折
-    if (isUnfoldableCore(m, metaToolNames) || refOf(state, m) === BLOCKED_REF) unfoldable = true;
+    // 模型写成回复正文的 compress 调用不是真的调用，与元工具调用同样对待：不折进摘要，由视图层摘掉
+    if (isUnfoldableCore(m, metaToolNames) || refOf(state, m) === BLOCKED_REF || isTextToolCall(m, metaToolNames)) unfoldable = true;
     if (!covered.has(m.id)) coveredAll = false;
     if (m.contentType === "tool-result") hasToolResult = true;
     tokens += countMessageTokens(m);

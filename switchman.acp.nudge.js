@@ -28,11 +28,12 @@ const DEFAULT_T3_GUIDANCE =
 // 每次调用 compress 都会让提供方的前缀缓存从折叠点起作废、把剩余历史重新计费一次，
 // 所以所有范围必须并进一次调用。这条提醒是静态的一行，不随范围数展开。
 export const ONE_CALL_HINT =
-  "MANDATORY APPEND-ONLY FOLD — ONE call, ONE string: call `compress` NOW as your ONLY tool call for this turn, covering the ENTIRE listed frontier range without gaps or partial ranges. Partial or skipped ranges will be rejected by the gateway.";
-// Anthropic 形态的请求容易让模型把摘要写成 <analysis>/<summary> 回复正文——那样没有工具调用，
-// 这一轮就结束了，会话停在原地。这条点名失败形态和要求的形状。
+  "MANDATORY APPEND-ONLY FOLD — ONE call, ONE string: call `compress` NOW as your ONLY tool call for this turn — a real tool call, never a line of reply text — covering the ENTIRE listed frontier range without gaps or partial ranges. Partial or skipped ranges will be rejected by the gateway.";
+// Anthropic 形态的请求容易让模型把摘要写成回复正文——<analysis>/<summary> 标签，或者干脆把调用本身
+// `compress({...})` 当成一行文字写出来（低思考档下更常见）：那样没有工具调用，这一轮就结束了，会话停在原地，
+// 下一轮还会照着模仿。这条点名失败形态和要求的形状。文案里不要给出「名字(参数)」这种可以直接抄成正文的调用样子。
 const ANTHROPIC_LANE_NOTE =
-  "Write the summary ONLY as the `compress` tool's `content` argument. Never emit `<analysis>` or `<summary>` tags in your reply text — they are not parsed, and a reply without a tool call ends the turn.";
+  "Write the summary ONLY as the `compress` tool's `content` argument, sent as a real `tool_use` block. Never emit `<analysis>` or `<summary>` tags in your reply text, and never type the call itself as text (a tool name followed by parentheses in your reply) — reply text is not executed, and a reply without a tool call ends the turn.";
 
 /** 四段规则文本；languagePreservation 打开时在各段末尾追加「保持语言」规则 */
 export function resolvePrompts(config) {
@@ -366,7 +367,7 @@ export function renderNudgeText(decision, options) {
         "",
         guidance,
         blockList,
-        `REQUIRED CALL NOW: ${toolName}({ content: "${startId}–${endId} optional topic\\nsummary markdown..." })`,
+        `REQUIRED CALL NOW: a REAL tool call to \`${toolName}\` with input { "content": "${startId}–${endId} optional topic\\nsummary markdown..." } — never as reply text.`,
         "",
         rules,
         "",
@@ -385,7 +386,7 @@ export function renderNudgeText(decision, options) {
     ? `REQUIRED ACTION THIS TURN:\n` +
       `1. STOP all other tool calls, file edits, and normal replies for this turn.\n` +
       `2. Call \`${toolName}\` NOW as your SOLE tool call, covering the ENTIRE append-only frontier range \`${exactRange}\` (all content after the system prompt and existing fixed blocks, up to the preserved recent steps — NO gaps, NO partial range; the preserved steps after it stay unfolded).\n` +
-      `3. Exact call shape: ${toolName}({ content: "${exactRange} <short topic>\\n<self-contained summary markdown>" })\n` +
+      `3. This must be a REAL tool call: tool name \`${toolName}\`, input { "content": "${exactRange} <short topic>\\n<self-contained summary markdown>" }. NEVER write it as reply text — text is not executed, ends the turn, and leaves the compression undone.\n` +
       `4. Partial or skipped ranges will be REJECTED. Once \`${toolName}\` succeeds, immediately resume the task from the summary.`
     : say(ONE_CALL_HINT);
 

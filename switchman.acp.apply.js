@@ -21,6 +21,7 @@ import { computeFrontierRange } from "./switchman.acp.recommend.js";
 import { countMessageTokens, numericRefOf, refOf, isSynthetic, isUnfoldableCore } from "./switchman.acp.message.js";
 import { countSummaryTokens } from "./switchman.acp.nudge.js";
 import { isRetiredPointer } from "./switchman.acp.parse.js";
+import { isTextToolCall } from "./switchman.acp.textcall.js";
 
 /** 摘要太长时工具结果里最多回显的范围数 */
 const LISTED_RANGES = 3;
@@ -39,17 +40,33 @@ function atomUnfoldable(messages, state, atomIds, atom, metaToolNames) {
   for (let i = 0; i < messages.length; i++) {
     if (atomIds[i] !== atom) continue;
     const m = messages[i];
-    if (m && !isSynthetic(m) && (isUnfoldableCore(m, metaToolNames) || refOf(state, m) === BLOCKED_REF)) return true;
+    // 模型写成回复正文的 compress 调用不是真的调用：有数字 ref 也不可折
+    if (m && !isSynthetic(m) && (isUnfoldableCore(m, metaToolNames) || isTextToolCall(m, metaToolNames) || refOf(state, m) === BLOCKED_REF)) return true;
   }
   return false;
 }
 
-/** 找出 frontier 里未被本批 T1 覆盖到的首尾 ref，用于给出精确可操作的报错 */
-function missingFrontierSpan(messages, state, atomIds, frontier, coveredAtoms) {
+/**
+ * 找出 frontier 里未被本批 T1 覆盖到的首尾 ref，用于给出精确可操作的报错。
+ * allowTail：只要求盖住的部分从前沿起点起连续，盖住的部分之后才开始的原子算留尾、不算缺口
+ * （补执行正文形式的调用时用：那份摘要是按当时的前沿写的，前沿之后又长了半截不该让整份摘要作废，留尾交给下一次折叠）。
+ */
+function missingFrontierSpan(messages, state, atomIds, frontier, coveredAtoms, allowTail) {
   const missing = new Set();
+  const firstIdx = new Map();
+  let lastCovered = -1;
+  if (allowTail) {
+    for (let i = frontier.startIndex; i <= frontier.endIndex; i++) {
+      const a = atomIds[i];
+      if (!firstIdx.has(a)) firstIdx.set(a, i);
+      if (coveredAtoms.has(a)) lastCovered = i;
+    }
+  }
   for (let i = 0; i < frontier.foldableAtoms.length; i++) {
     const a = frontier.foldableAtoms[i];
-    if (!coveredAtoms.has(a)) missing.add(a);
+    if (coveredAtoms.has(a)) continue;
+    if (allowTail && firstIdx.get(a) > lastCovered) continue;
+    missing.add(a);
   }
   if (missing.size === 0) return null;
   let first = null;
@@ -89,7 +106,7 @@ export function applyCompression(input) {
   const state = JSON.parse(JSON.stringify(original));
   const atomIds = computeAtomIds(messages);
   const bounds = atomBounds(atomIds);
-  const protection = computeProtection(messages, state, config, atomIds);
+  const protection = computeProtection(messages, state, config, atomIds, metaToolNames);
   const appendOnly = config.appendOnly !== false;
   // 严格前沿追加模式：在应用任何范围前锁定当前唯一合法的前沿区间（系统提示词 + 固定前缀 + 已有固定块之后的全部可折内容）
   const frontier = appendOnly ? computeFrontierRange(messages, original, config, { atomIds, protection, metaToolNames }) : null;
@@ -143,7 +160,7 @@ export function applyCompression(input) {
 
   // 严格前沿追加硬校验：本批 T1 折叠必须原子性地覆盖前沿全量（无前插、无跳空、无留尾）
   if (appendOnly && hadT1Spec && created.length > 0 && frontier) {
-    const missing = missingFrontierSpan(messages, state, atomIds, frontier, coveredFrontierAtoms);
+    const missing = missingFrontierSpan(messages, state, atomIds, frontier, coveredFrontierAtoms, input.allowTail === true);
     if (missing) {
       const msg =
         `Append-only folding requires compressing the ENTIRE frontier range ${frontier.startRef}–${frontier.endRef} without gaps or partial ranges (uncovered: ${missing}). ` +

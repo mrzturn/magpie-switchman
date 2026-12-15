@@ -19,12 +19,18 @@ export { censusOf, CENSUS_CATEGORIES, stubInfoOf } from "./switchman.acp.census.
 import { processTurn, collectContent, callKeyOfContent } from "./switchman.acp.view.js";
 import { applyCompression, deactivateBlock } from "./switchman.acp.apply.js";
 import { parseCompressArgs } from "./switchman.acp.parse.js";
+import { findTextToolCalls, parseTextToolCall } from "./switchman.acp.textcall.js";
 import { statusText, searchContext, searchText } from "./switchman.acp.report.js";
 import { initialAcpState } from "./switchman.acp.state.js";
 import { contextWindowFor } from "./switchman.options.js";
 
+export { parseTextToolCall, findTextToolCalls, isTextToolCall } from "./switchman.acp.textcall.js";
+
 /** 内核版本：状态文件与发布目录都带它，版本不符时拒绝带着旧状态跑 */
 export const ACP_KERNEL_VERSION = 1;
+
+/** 正文形式调用的备忘录上限（key → 结果），超出后丢最旧的 */
+const TEXT_CALL_MEMO = 50;
 
 /**
  * 工具执行前的准备：在状态副本上跑一遍 processTurn（不发 nudge），
@@ -81,6 +87,70 @@ export function runCompress(session, args, extra) {
     now: extra.now,
   });
   return { ok: out.blocksCreated > 0, text: out.result, state: out.state || session.state, outcome: out.outcome, blocks: out.blocks || [] };
+}
+
+/**
+ * 补执行正文形式的 compress 调用（见 switchman.acp.textcall.js）。
+ * 必须在 processTurn 之后调用：范围校验要用 state.messageRefs，新消息得先有 ref。
+ * 每个调用（按参数内容的 key）只处理一次，结果记在 state.meta.textCalls（key → applied | refused | invalid），
+ * 之后同一份正文再出现在请求里也不重复试。
+ * 多坨并存时从最新的一坨试起：每次重试时 nudge 给的前沿都比上一次长，最新那份摘要覆盖的范围最宽。
+ * 返回 { state, handled, applied }：
+ *   state   可以落盘的状态（不改入参；有调用被处理过时带备忘录，建块成功时就是新状态）
+ *   handled 本次新处理的调用 [{ key, status, at }]（不含备忘录里已有的，最新在前）
+ *   applied 本次建块成功的个数；> 0 时调用方应在新状态上重跑 processTurn 再算视图与 nudge
+ */
+export function recoverTextToolCalls(opts) {
+  const state = opts.state;
+  const toolName = opts.compressToolName;
+  const found = toolName ? findTextToolCalls(opts.messages, [toolName]) : [];
+  let next = state;
+  const memo = {};
+  const handled = [];
+  let applied = 0;
+  const done = (state.meta && state.meta.textCalls) || {};
+  for (const key of Object.keys(done)) memo[key] = done[key];
+  const metaToolNames = new Set([toolName]);
+  for (let k = found.length - 1; k >= 0; k--) {
+    const f = found[k];
+    const key = callKeyOfContent(f.args);
+    if (memo[key]) continue;
+    const parsed = parseCompressArgs(f.args);
+    let status;
+    if (!parsed.ok) {
+      status = "invalid";
+    } else {
+      // 与真实调用同一条校验路径：范围必须是当前可折的前沿，参数被拒就不建块、状态不动。
+      // allowTail：这份摘要是按它被写下时的前沿写的，前沿之后又长了的内容不算缺口
+      const out = applyCompression({
+        state: next,
+        messages: opts.messages,
+        ranges: parsed.ranges,
+        config: opts.config,
+        metaToolNames,
+        callKey: key,
+        now: opts.now,
+        allowTail: true,
+      });
+      if (out.blocksCreated > 0) {
+        next = out.state || next;
+        applied++;
+        status = "applied";
+      } else {
+        status = "refused";
+      }
+    }
+    memo[key] = status;
+    handled.push({ key, status, at: f.i });
+  }
+  if (handled.length > 0) {
+    const keys = Object.keys(memo);
+    const kept = {};
+    for (let i = Math.max(0, keys.length - TEXT_CALL_MEMO); i < keys.length; i++) kept[keys[i]] = memo[keys[i]];
+    // 一块都没建成时 next 还是入参那个对象：浅拷贝一份再写备忘录，不改调用方的 state
+    next = { ...next, meta: { ...(next.meta || {}), textCalls: kept } };
+  }
+  return { state: next, handled, applied };
 }
 
 /** 执行 decompress（只读取回，或 expand 展开一个块） */

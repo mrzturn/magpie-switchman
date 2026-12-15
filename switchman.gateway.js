@@ -20,7 +20,7 @@ import { hash64 } from "./switchman.hash.js";
 import * as PROTO from "./switchman.acp.protocols.js";
 import { resolveSessionsDir, sessionKeyOf, loadSession, saveSession, saveUsage, compareHistory, resetSession, collectSessionGarbage, initialAcpState } from "./switchman.session.js";
 import { ensureKernelPublished, resolveKernelRoot } from "./switchman.kernel-publish.js";
-import { resolveAcpConfig, processTurn, renderNudgeText, buildCompressSystemPrompt, isAcpState, pickCompressToolFromMap } from "./switchman.acp.index.js";
+import { resolveAcpConfig, processTurn, renderNudgeText, buildCompressSystemPrompt, isAcpState, pickCompressToolFromMap, recoverTextToolCalls } from "./switchman.acp.index.js";
 import { applyCompressThinking, thinkingShapeOf } from "./switchman.acp.thinking.js";
 import { journalTurn, completeTurn, ledgerOf, systemTextOf } from "./switchman.turns.js";
 
@@ -174,7 +174,7 @@ export function runSummaryRequest(args) {
       generation = "sidecar";
     }
   }
-  const state = sidecar ? JSON.parse(JSON.stringify(sess.state)) : sess ? sess.state : initialAcpState();
+  let state = sidecar ? JSON.parse(JSON.stringify(sess.state)) : sess ? sess.state : initialAcpState();
   // 每步明细要用「处理前 / 处理后」的活动块差分出这一步发生的事（新块、蒸馏、展开）
   const before = ledgerOf(state);
   const usage = sess && sess.usage && typeof sess.usage.input === "number" ? sess.usage : null;
@@ -189,15 +189,28 @@ export function runSummaryRequest(args) {
     delete state.meta.pendingForcedToolChoice;
     metaChanged = true;
   }
-  // 折叠轮降思考的 400 自动熔断：判法同上——改过思考参数后以一模一样的 ids 重试，说明上游不认
+  // 折叠轮降思考的异常熔断：熔断后本会话不再改思考参数（即退回 keep）。判法有两条：
+  // ① 改过思考参数后以一模一样的 ids 重试，说明上游不认（如 HTTP 400），与上面 toolChoice 的判法相同；
+  // ② 降过思考的那一轮，模型回复里一个工具调用都没有（正文形式的 compress 调用另由下面的补执行处理）——
+  //    没有按指令行动。记号 loweredFold 在降档那一轮落盘，下一轮按「这一轮新出现的 assistant 核心」判定；
+  //    同 ids 重试没有新核心，不会误触 ②
+  const thinkingFused = [];
+  let loweredReply = null;
   if (!sidecar && state.meta && state.meta.pendingThinkingChange) {
     if (state.meta.pendingThinkingChange === idsSig) {
       state.meta.thinkingUnsupported = true;
+      thinkingFused.push("fused(400)");
     }
     delete state.meta.pendingThinkingChange;
     metaChanged = true;
   }
-  const result = processTurn({
+  if (!sidecar && state.meta && state.meta.loweredFold) {
+    delete state.meta.loweredFold;
+    metaChanged = true;
+    const known = state.messageRefs.byRaw;
+    loweredReply = cores.filter((m) => m.role === "assistant" && !known[m.id]);
+  }
+  let result = processTurn({
     messages: cores,
     state,
     config,
@@ -207,6 +220,40 @@ export function runSummaryRequest(args) {
     compressToolName: compressTool,
     injectNudge: !sidecar,
   });
+  // 正文形式的 compress 调用：上一轮模型把调用写成了回复正文（降思考后偶发），摘要其实已经写好。
+  // 按真实调用同一条校验路径补执行；建了块就在新状态上重跑一遍，视图与 nudge 决策才是建块之后的
+  //（没建块不重跑：重跑会给挂起的 nudge 多记一次追打）。
+  // 只要出现过一次就熔断本会话的降思考（thinkingUnsupported）：之后折叠轮按客户端自己的思考档位走
+  let textHandled = 0;
+  let textApplied = 0;
+  if (!sidecar) {
+    const recovered = recoverTextToolCalls({ state, messages: cores, config, compressToolName: compressTool, now: start });
+    if (recovered.handled.length > 0) {
+      textHandled = recovered.handled.length;
+      textApplied = recovered.applied;
+      state = recovered.state; // 处理过就换新状态（备忘录在里面），不改会话原来的 state 对象
+      if (textApplied > 0) {
+        result = processTurn({
+          messages: cores,
+          state,
+          config,
+          limit,
+          tokenCount: usage ? usage.input + usage.output : 0,
+          tokenCountSource: usage ? "usage" : "estimate",
+          compressToolName: compressTool,
+          injectNudge: true,
+        });
+      }
+      if (!state.meta.thinkingUnsupported) state.meta.thinkingUnsupported = true;
+      metaChanged = true;
+    }
+  }
+  // 降过思考的那一轮回复里没有工具调用：同样是降档后的异常，熔断本会话的降思考
+  if (loweredReply && loweredReply.length > 0 && !state.meta.thinkingUnsupported && !loweredReply.some((m) => m.contentType === "tool-call")) {
+    state.meta.thinkingUnsupported = true;
+    metaChanged = true;
+    thinkingFused.push("fused(no-tool-call)");
+  }
   const nudge = result.view.find((v) => v.synthetic === "nudge");
   const promptText = buildCompressSystemPrompt(tools);
   const nudgeText = nudge ? renderNudgeText(result.decision, { toolName: compressTool, protocol, prompts: result.decision.prompts }).text : "";
@@ -219,6 +266,7 @@ export function runSummaryRequest(args) {
   const thinkingNote = thinkingMode && thinkingChanged.length === 0 ? "n/a(" + thinkingShapeOf(protocol, body) + ")" : null;
   if (thinkingChanged.length > 0) {
     state.meta.pendingThinkingChange = idsSig;
+    state.meta.loweredFold = true; // 留给下一轮判定「回复里有没有工具调用」
     metaChanged = true;
   }
   const thinkingBlocksForceTool = protocol === "anthropic" && !!(body.thinking && typeof body.thinking === "object" && body.thinking.type !== "disabled");
@@ -311,7 +359,9 @@ export function runSummaryRequest(args) {
       nudgeReason: d.reason,
       nudgeAttempts: nudge ? d.attempts || 1 : 0,
       forcedToolChoice: appliedForceTool,
-      thinking: thinkingNote ? [thinkingNote] : thinkingChanged,
+      thinking: thinkingNote ? [thinkingNote].concat(thinkingFused) : thinkingChanged.concat(thinkingFused),
+      textCalls: textHandled,
+      textCallApplied: textApplied,
       messages: cores.length,
       viewMessages: PROTO.messageCountOf(protocol, out),
       ms: 0,
@@ -364,6 +414,8 @@ export function formatSummaryLog(info) {
       : "nudge -",
   );
   if (info.generation !== "continue") parts.push(info.generation);
+  // 正文形式的 compress 调用被补执行过（applied = 其中建块成功的个数）
+  if (info.textCalls > 0) parts.push(`text-call ${info.textCalls}(applied ${info.textCallApplied})`);
   parts.push(`${info.messages}→${info.viewMessages} msgs`, `${info.ms}ms`);
   return "[acp] " + parts.join(" · ");
 }

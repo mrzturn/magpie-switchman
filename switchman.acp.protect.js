@@ -9,12 +9,15 @@
 
 import { coveredMessageIds } from "./switchman.acp.state.js";
 import { countMessageTokens, isSynthetic, numericRefOf } from "./switchman.acp.message.js";
+import { isTextToolCall } from "./switchman.acp.textcall.js";
 
 /**
  * 返回 { refs: Set<ref>, atomProtected: boolean[]（按原子号） }
  * 仅从结尾往前形成连续保护后缀，绝不保护几十轮前的旧用户消息去切开前沿连续区间。
+ * metaToolNames（可选）：给了就把模型写成回复正文的工具调用当成不存在——它不是模型的一步，既不保护也不算步数，
+ * 否则它一出现就把保护尾整体挪一步，补执行时摘要的范围就对不上前沿了。
  */
-export function computeProtection(messages, state, config, atomIds) {
+export function computeProtection(messages, state, config, atomIds, metaToolNames) {
   let atomCount = 0;
   for (let i = 0; i < atomIds.length; i++) if (atomIds[i] + 1 > atomCount) atomCount = atomIds[i] + 1;
   const atomProtected = new Array(atomCount).fill(false);
@@ -30,6 +33,7 @@ export function computeProtection(messages, state, config, atomIds) {
     if (!m || isSynthetic(m) || covered.has(m.id)) continue;
     const ref = numericRefOf(state, m);
     if (!ref) continue;
+    if (isTextToolCall(m, metaToolNames)) continue;
     visible.push({ i, ref, tokens: countMessageTokens(m) });
   }
 

@@ -1,8 +1,8 @@
-// 折叠轮降思考：带强制压缩指令的那一轮只需要写摘要，把请求里已有的思考参数降到低档（或关闭）。
+// 折叠轮降思考：带强制压缩指令的那一轮只需要写摘要，把请求里已有的思考参数降到当前模型支持的最低档（或关闭）。
 // 原则：只改请求体里已经存在的字段，不凭空引入客户端没发的参数——例外有两个：Anthropic 的 adaptive
-// 思考只有 output_config.effort 这一个旋钮，请求没带时补一个；模型只给了「开/关」而没有低档可降时
-// （如 GLM 式 thinking: { type: "enabled" }），"low" 退到关闭。上游不认改后的参数时由网关熔断回退
-// （switchman.gateway.js：同 ids 重试即视为 400，本会话内不再改）。
+// 思考只有 output_config.effort 这一个旋钮，请求没带时补一个；模型只给了「开/关」而没有档位可降时
+// （如 GLM 式 thinking: { type: "enabled" }），"min" 退到关闭。出异常时由网关熔断为 keep：降档后上游 400、
+// 或模型把调用写成了回复正文 / 一个工具调用都没发，本会话内不再改。
 
 /** 低档思考的 token 预算上限（Anthropic 协议下限是 1024） */
 export const LOW_THINKING_BUDGET = 2048;
@@ -19,7 +19,7 @@ function set(obj, key, value, field, changed) {
   changed.push(field);
 }
 
-/** 降档位：low 取 "low"，off 取 "none"；已经不高于目标档位的不动（不把 minimal 抬成 low） */
+/** 降档位：min 取 "low"（effort 类档位的最低一档；none / minimal 只有部分模型支持，不贸然用），off 取 "none"；已经不高于目标档位的不动（不把 minimal 抬成 low） */
 function lowerLevel(current, mode, field, changed, obj, key) {
   const target = mode === "off" ? "none" : "low";
   if (typeof current !== "string" || rankOf(current) <= rankOf(target)) return;
@@ -85,17 +85,18 @@ export function thinkingShapeOf(protocol, body) {
  * 就地改写请求体里的思考参数。
  * @param {"anthropic"|"chat"|"responses"|"google"} protocol
  * @param {object} body 请求体（会被就地修改）
- * @param {"low"|"off"} mode
+ * @param {"min"|"off"} mode（"low" 是 "min" 的旧名）
  * @returns {string[]} 被改动的字段路径；空数组 = 请求里没有可改的思考参数（或该协议不支持）
  */
 export function applyCompressThinking(protocol, body, mode) {
-  if (!isObject(body) || (mode !== "low" && mode !== "off")) return [];
+  if (mode === "low") mode = "min";
+  if (!isObject(body) || (mode !== "min" && mode !== "off")) return [];
   const changed = [];
   if (protocol === "anthropic") {
     const t = body.thinking;
     if (!isObject(t) || t.type === "disabled") return changed;
     const k = knobsOf(protocol, body);
-    // 只开了 thinking、既没有预算也没有档位可降：low 退到关闭（写摘要不值得长思考）
+    // 只开了 thinking、既没有预算也没有档位可降：min 退到关闭（写摘要不值得长思考）
     if (mode === "off" || (k.budget === null && k.effort === null && t.type !== "adaptive")) {
       // thinking 关掉后，上游才允许协议级 tool_choice 强锁（适配器随后会补 tool_choice）
       set(body, "thinking", { type: "disabled" }, "thinking", changed);
@@ -126,7 +127,7 @@ export function applyCompressThinking(protocol, body, mode) {
       if (isObject(body.reasoning)) lowerLevel(body.reasoning.effort, mode, "reasoning.effort", changed, body.reasoning, "effort");
     }
     if (k.budget !== null) set(body.reasoning, "max_tokens", lowerBudget(k.budget, mode), "reasoning.max_tokens", changed);
-    // GLM / DeepSeek 式的开关：thinking: { type: "enabled" | "disabled" }，没有档位时 low 也只能关掉
+    // GLM / DeepSeek 式的开关：thinking: { type: "enabled" | "disabled" }，没有档位时 min 也只能关掉
     if (k.on !== null && k.on !== "disabled" && (mode === "off" || k.effort === null)) {
       set(body, "thinking", { type: "disabled" }, "thinking", changed);
     }
@@ -139,9 +140,8 @@ export function applyCompressThinking(protocol, body, mode) {
     const k = knobsOf(protocol, body);
     if (k.budget !== null) set(tc, "thinkingBudget", lowerBudget(k.budget, mode), "generationConfig.thinkingConfig.thinkingBudget", changed);
     else if (k.level !== null) {
-      // 没有 budget 只有档位时，off 只能降到最低档（Gemini 3 关不掉思考）
-      if (mode === "low") lowerLevel(k.level, "low", "generationConfig.thinkingConfig.thinkingLevel", changed, tc, "thinkingLevel");
-      else if (k.level !== "minimal") set(tc, "thinkingLevel", "minimal", "generationConfig.thinkingConfig.thinkingLevel", changed);
+      // 只有档位没有预算：min 与 off 都降到最低档 minimal（Gemini 3 关不掉思考）
+      if (k.level !== "minimal") set(tc, "thinkingLevel", "minimal", "generationConfig.thinkingConfig.thinkingLevel", changed);
     }
   }
   return changed;

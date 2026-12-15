@@ -5,6 +5,7 @@
 //   2. 保护与推荐   算出软保护区、可压缩区间
 //   3. 视图          被活动块覆盖的消息从视图里拿掉，换成一条摘要消息；
 //                    已完成的 compress 轮（写摘要的思考 + 调用 + 结果）整个退出，摘要块之间不留缝；
+//                    模型写成回复正文的 compress 调用也退出（它不是真的调用）；
 //                    给可见消息加 <acp> 标签
 //   4. 决策          要不要发 nudge、发哪一层；发就盖戳并追加在视图末尾
 //
@@ -19,6 +20,7 @@ import { decideNudge, stampNudgeShown, rideDownStamps, resolvePrompts, countSumm
 import { resolveGrowthTokens } from "./switchman.acp.config.js";
 import { hash64 } from "./switchman.hash.js";
 import { countMessageTokens, numericRefOf, isSynthetic, isUnfoldableCore } from "./switchman.acp.message.js";
+import { isTextToolCall } from "./switchman.acp.textcall.js";
 
 export const SUMMARY_HEADER = "[Compressed conversation section]";
 /** decompress 一次最多回显这么多字符（约 6K token）：再大就该按更窄的范围分次取 */
@@ -66,7 +68,7 @@ export function processTurn(input) {
 
   // —— 2. 保护与推荐 ——
   const atomIds = computeAtomIds(messages);
-  const protection = computeProtection(messages, state, config, atomIds);
+  const protection = computeProtection(messages, state, config, atomIds, metaToolNames);
   const step = resolveGrowthTokens(input.limit, config);
   const ranges = buildCompressibleRanges(messages, state, config, { atomIds, protection, metaToolNames, mergeThresholdTokens: step });
 
@@ -247,6 +249,8 @@ const callKeyOf = (input) => callKeyOfContent(input);
  * 要退出视图的 compress 轮：返回这些核心消息的 id 集合。
  * 一次 compress 调用在两种情况下整轮退出：摘要已由块承接（块的 callKey 与它相同），或它已被更新的一次调用取代。
  * 只有还没有对应块的最新一次调用（失败或待定）留着，模型可以据此重试。
+ * 正文形式的调用（模型把 `compress({...})` 写成了回复正文，见 switchman.acp.textcall.js）一律退出：
+ * 它不是真的调用，留在视图里只会被下一轮照着模仿；补执行与它退不退出无关，由网关在 processTurn 之后处理。
  * 一轮 = 调用 + 它的结果 + 这一轮写摘要的思考。调用与结果一定一起退出，不会留下没有结果的调用。
  * 思考只在不妨碍别人的前提下退出：
  *   - 只退与调用同属一段连续 assistant 核心的 reasoning（Anthropic 的 thinking 块、Chat 的 reasoning_content、
@@ -257,6 +261,7 @@ const callKeyOf = (input) => callKeyOfContent(input);
  */
 export function droppedCompressTurns(messages, metaToolNames, state, activeIds) {
   const isCompressCall = (m) => m.contentType === "tool-call" && metaToolNames.has(m.toolName);
+  const isTextCall = (m) => isTextToolCall(m, metaToolNames);
   const isDraft = (m) => m.role === "assistant" && (m.contentType === "reasoning" || (m.contentType === "opaque" && m.opaque === "reasoning"));
   const retiredKeys = new Set();
   for (const b of (state && Array.isArray(state.blocks) ? state.blocks : [])) {
@@ -265,11 +270,13 @@ export function droppedCompressTurns(messages, metaToolNames, state, activeIds) 
   const calls = [];
   for (let i = 0; i < messages.length; i++) {
     const m = messages[i];
+    if (!m) continue;
     if (isCompressCall(m)) calls.push({ i, m, key: callKeyOf(m.input), gone: false });
+    else if (isTextCall(m)) calls.push({ i, m, key: null, gone: true, text: true });
   }
-  // 最后一次调用：有块承接才退出；更早的调用：已被取代，一律退出
+  // 最后一次真实调用：有块承接才退出；更早的调用：已被取代，一律退出（正文形式的调用在上面已经标了 gone）
   calls.forEach((c, k) => {
-    c.gone = k < calls.length - 1 || retiredKeys.has(c.key);
+    if (!c.text) c.gone = k < calls.length - 1 || retiredKeys.has(c.key);
   });
   const goneIds = new Set();
   for (const c of calls) if (c.gone) goneIds.add(c.m.id);
@@ -278,9 +285,11 @@ export function droppedCompressTurns(messages, metaToolNames, state, activeIds) 
   for (const c of calls) {
     if (!c.gone) continue;
     dropped.add(c.m.id);
-    for (let j = 0; j < messages.length; j++) {
-      const r = messages[j];
-      if (r && r.role !== "assistant" && r.toolCallId === c.m.toolCallId && (r.contentType === "tool-result" || r.opaque === "tool_result")) dropped.add(r.id);
+    if (!c.text) {
+      for (let j = 0; j < messages.length; j++) {
+        const r = messages[j];
+        if (r && r.role !== "assistant" && r.toolCallId === c.m.toolCallId && (r.contentType === "tool-result" || r.opaque === "tool_result")) dropped.add(r.id);
+      }
     }
     // 这一段 assistant 核心的范围：一条消息里的各块在 cores 里连续，Responses 的相邻条目也是
     let a = c.i;

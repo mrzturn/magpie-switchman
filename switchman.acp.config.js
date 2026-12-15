@@ -49,14 +49,19 @@ export const ACP_DEFAULTS = {
   //   "off"             仅靠强制指令与每轮持续追打，不改 tool_choice
   forceToolChoice: "escalate",
 
-  // 折叠轮的思考等级：带强制压缩指令的那一轮只要求写摘要，不值得按任务档位长思考（写摘要的草稿本来就
-  // 会原样写进调用参数，思考越长越浪费）。只在带 nudge 的那一轮生效，只改请求体里已有的思考参数：
-  //   "low"（默认）  降到低档（Anthropic：output_config.effort 或 reasoning.effort 降为 low、budget_tokens 降到
-  //                  LOW_THINKING_BUDGET；Chat：reasoning_effort low；Responses：reasoning.effort low；
-  //                  Gemini：thinkingLevel low、thinkingBudget 降到低档）。请求里只有开关、没有档位时退到关闭
-  //   "off"          该轮关闭思考（上游返回 400 时按 toolChoiceUnsupported 的判法自动熔断，本会话不再改）
+  // 折叠轮的思考等级：带强制压缩指令的那一轮只要求写摘要，不值得按任务档位长思考（写摘要的草稿本来就会
+  // 原样写进调用参数，思考越长越浪费）。只在带 nudge 的那一轮生效，只改请求体里已有的思考参数：
+  //   "min"（默认）  降到当前模型支持的最低档——网关只能从请求体里已有的参数判断：effort 类档位
+  //                  （Anthropic output_config.effort、Chat reasoning_effort、Responses reasoning.effort）降为 low
+  //                  （none / minimal 只有部分模型支持，不贸然用）；budget_tokens / max_tokens / thinkingBudget
+  //                  降到 LOW_THINKING_BUDGET；Gemini thinkingLevel 降为 minimal；请求里只有开关、没有档位时
+  //                  （GLM 式 thinking.type）退到关闭
+  //   "off"          该轮关闭思考
   //   "keep"         不动请求里的思考参数
-  compressThinking: "low",
+  // 出异常时本会话自动熔断为 keep（state.meta.thinkingUnsupported）：降档后上游返回 400（同 ids 重试）、
+  // 模型把调用写成了回复正文（见 switchman.acp.index.js 的 recoverTextToolCalls）、或降过思考的那一轮回复里
+  // 一个工具调用都没发——实测 glm-5.4 在 low 档的折叠轮会偶发后两种情况。
+  compressThinking: "min",
 
   // 一次折叠的硬门槛（字符数）与摘要长度（字符数）
   minCompressRange: 5000,
@@ -85,6 +90,8 @@ function str(v, def, allowed) {
 export function resolveAcpConfig(raw) {
   const r = raw && typeof raw === "object" && !Array.isArray(raw) ? raw : {};
   const D = ACP_DEFAULTS;
+  // "low" 是 "min" 的旧名（上一版的默认值），读到时按 "min" 处理
+  const thinkingMode = str(r.compressThinking, D.compressThinking, ["min", "low", "off", "keep"]);
   return {
     growthRatio: num(r.growthRatio, D.growthRatio, 0, 1),
     growthFloor: Math.round(num(r.growthFloor, D.growthFloor, 1000, 10000000)),
@@ -105,7 +112,7 @@ export function resolveAcpConfig(raw) {
     preserveRecentTokens: Math.round(num(r.preserveRecentTokens, D.preserveRecentTokens, 0, 100000000)),
     appendOnly: typeof r.appendOnly === "boolean" ? r.appendOnly : D.appendOnly,
     forceToolChoice: str(r.forceToolChoice, D.forceToolChoice, ["escalate", "always", "off"]),
-    compressThinking: str(r.compressThinking, D.compressThinking, ["low", "off", "keep"]),
+    compressThinking: thinkingMode === "low" ? "min" : thinkingMode,
     minCompressRange: Math.round(num(r.minCompressRange, D.minCompressRange, 0, 100000000)),
     maxSummaryLength: Math.round(num(r.maxSummaryLength, D.maxSummaryLength, 200, 1000000)),
     minSummaryLength: Math.round(num(r.minSummaryLength, D.minSummaryLength, 0, 10000)),
